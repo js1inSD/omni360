@@ -206,6 +206,15 @@ const StoreRelease *StoreReleaseOf(const StoreGame *game, int version)
     return (at < COUNT_OF(kStoreReleases)) ? &kStoreReleases[at] : NULL;
 }
 
+unsigned long long StoreUnpackedSize(const char *item, const char *zip)
+{
+    for (int i = 0; i < COUNT_OF(kStoreDiscs); ++i)
+        if (kStoreDiscs[i].unpackedMB != 0 && strcmp(kStoreDiscs[i].zip, zip) == 0 &&
+            strcmp(StoreItemOf(&kStoreDiscs[i]), item) == 0)
+            return kStoreDiscs[i].unpackedMB * 1024ULL * 1024;
+    return 0;
+}
+
 const StoreDisc *StoreReleaseDisc(const StoreRelease *release, int disc)
 {
     if (release == NULL || disc < 0 || disc >= release->discCount)
@@ -222,6 +231,12 @@ const StoreDisc *StoreReleaseDisc(const StoreRelease *release, int disc)
         return NULL;
     const int index = kStoreReleaseDiscs[at];
     return (index < COUNT_OF(kStoreDiscs)) ? &kStoreDiscs[index] : NULL;
+}
+
+bool StoreReleaseIsFolder(const StoreRelease *release)
+{
+    const StoreDisc *disc = StoreReleaseDisc(release, 0);
+    return disc != NULL && (disc->flags & STORE_FLAG_FOLDER) != 0;
 }
 
 unsigned short StoreReleaseRegions(const StoreRelease *release)
@@ -296,6 +311,23 @@ const XblaGame *ArcadeGameByRar(const char *rar)
     for (int i = 0; i < XBLIG_GAME_COUNT; ++i)
     {
         if (strcmp(kXbligGames[i].rar, rar) == 0)
+            return &kXbligGames[i];
+    }
+    return NULL;
+}
+
+const XblaGame *ArcadeGameByItemRar(const char *item, const char *rar)
+{
+    if (item == NULL || rar == NULL)
+        return NULL;
+    for (int i = 0; i < XBLA_GAME_COUNT; ++i)
+    {
+        if (strcmp(kXblaGames[i].rar, rar) == 0 && strcmp(ArcadeItemOf(&kXblaGames[i]), item) == 0)
+            return &kXblaGames[i];
+    }
+    for (int i = 0; i < XBLIG_GAME_COUNT; ++i)
+    {
+        if (strcmp(kXbligGames[i].rar, rar) == 0 && strcmp(ArcadeItemOf(&kXbligGames[i]), item) == 0)
             return &kXbligGames[i];
     }
     return NULL;
@@ -747,8 +779,13 @@ unsigned long StoreReleaseLanguages(const StoreRelease *release)
 unsigned long StoreGameLanguages(const StoreGame *game)
 {
     unsigned long bits = 0;
+    const bool folders = StoreReleaseIsFolder(StoreReleaseOf(game, 0)); // first only where it's all there is
     for (int v = 0; game != NULL && v < game->versionCount; ++v)
-        bits |= StoreReleaseLanguages(StoreReleaseOf(game, v));
+    {
+        const StoreRelease *release = StoreReleaseOf(game, v);
+        if (folders || !StoreReleaseIsFolder(release))
+            bits |= StoreReleaseLanguages(release);
+    }
     return bits;
 }
 

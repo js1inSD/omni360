@@ -33,10 +33,16 @@
 //	                                    page that this console can install
 //	GET  /pc/done?item=I&file=F         the console installed one: remove it
 //	                                    from the page and drop its cached file
+//	POST /pc/console/status             Omni360's live activity, queue and speed
+//	GET  /pc/local/queue                JSON list of local games prepared on
+//	                                    this PC (ISO converted to GOD, or a
+//	                                    GOD / folder / XBLA package)
+//	GET  /pc/local/file/<id>/<rel>      one prepared file; Range supported
+//	GET  /pc/local/done?id=ID           the console installed one: drop it
 //
-// Separately, a page on 127.0.0.1 (opened from the tray) lets the user queue
-// Store games while the console is off (issue #157). It downloads into the
-// same cache with archive.org keys saved on the PC; see pcfirst.go. When a
+// Separately, a page on 127.0.0.1 (opened from the tray, or by the link that
+// -terminal prints) lets the user queue Store games while the console is off
+// (issue #157). It downloads into the same cache with archive.org keys saved on the PC; see pcfirst.go. When a
 // paired console starts, it asks /pc/queue and installs the games itself.
 package main
 
@@ -49,6 +55,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"time"
 
 	"fyne.io/systray"
@@ -71,6 +79,8 @@ type app struct {
 	pinned       bool   // -cache was given: the tray can't change the folder
 	pcURL        string // local page for downloading games on the PC first
 	pc           *pcQueue
+	terminal     bool // -terminal was given: no tray
+	local        *localQueue
 }
 
 func main() {
@@ -81,10 +91,14 @@ func main() {
 	cacheGB := flag.Int64("cache-gb", 50, "how much the downloads folder may hold, in GB")
 	flag.IntVar(&httpPort, "port", httpPort, "HTTP port the console reads from")
 	showVersion := flag.Bool("version", false, "print the version and quit")
+	terminal := flag.Bool("terminal", false, "answer pairing in this terminal, with no tray or dialogs (Linux only)")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("Omni360 Helper %s (protocol %d)\n", helperVersion, protocol)
 		return
+	}
+	if *terminal && runtime.GOOS != "linux" {
+		log.Fatal("-terminal works on Linux only")
 	}
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
@@ -97,7 +111,7 @@ func main() {
 		log.SetOutput(fileFirst{f})
 	}
 
-	a := &app{dataDir: *dataDir, logPath: logPath, settings: loadSettings(*dataDir), updates: newUpdater()}
+	a := &app{dataDir: *dataDir, logPath: logPath, settings: loadSettings(*dataDir), updates: newUpdater(), terminal: *terminal}
 	a.downloadsDir = *dataDir
 	switch {
 	case *cacheDir != "":
@@ -127,12 +141,16 @@ func main() {
 	a.store = newStore(a.downloadsDir, *conns, *cacheGB<<30)
 	a.pair = loadPairing(*dataDir)
 	a.pc = newPcQueue(a.store, a.dataDir)
+	if a.terminal {
+		a.pair.ask = askInTerminal
+	}
+	a.local = newLocalQueue(a.dataDir)
 
 	name, _ := os.Hostname()
 	go announce(name, a.pair.ID)
 
 	mux := http.NewServeMux()
-	registerHandlers(mux, a.store, a.pair, a.pc)
+	registerHandlers(mux, a.store, a.pair, a.pc, a.local)
 	a.srv = &http.Server{
 		Handler:           logRequests(mux),
 		ReadHeaderTimeout: 30 * time.Second,
@@ -151,6 +169,9 @@ func main() {
 	}()
 	go a.updates.checkLoop(a)
 	startPcPage(a)
+	if a.terminal {
+		runTerminal(a)
+	}
 	runTray(a)
 }
 
@@ -159,6 +180,10 @@ func main() {
 func startPcPage(a *app) {
 	q := a.pc
 	go q.run()
+	if a.local != nil {
+		go a.local.run()
+		a.local.wakeUp()
+	}
 
 	token := randomHex(16)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -167,7 +192,8 @@ func startPcPage(a *app) {
 		return
 	}
 	a.pcURL = "http://" + ln.Addr().String() + "/?k=" + token
-	srv := &http.Server{Handler: newPcMux(q, token), ReadHeaderTimeout: 10 * time.Second}
+	pagePairing, pageStore = a.pair, a.store
+	srv := &http.Server{Handler: newPcMux(q, a.local, token), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Printf("download page stopped: %v", err)
@@ -194,6 +220,12 @@ func listen(addr string) (net.Listener, error) {
 // restart starts cmd - this program again, or its update - and quits this
 // one once it has.
 func (a *app) restart(cmd *exec.Cmd) error {
+	if a.terminal {
+		// In place, so the new one keeps the terminal. The port closes with
+		// this program.
+		log.Printf("restarting")
+		return syscall.Exec(cmd.Path, cmd.Args, os.Environ())
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -293,7 +325,11 @@ func subnetBroadcasts() []broadcastTarget {
 
 func logRequests(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log.Printf("%s %s %s %s", r.RemoteAddr, r.Method, r.URL.Path, r.Header.Get("Range"))
+		// The console's status comes every 3 seconds: about 2 MB a day of
+		// lines saying nothing, in a log only cleared when the helper starts.
+		if r.URL.Path != "/pc/console/status" {
+			log.Printf("%s %s %s %s", r.RemoteAddr, r.Method, r.URL.Path, r.Header.Get("Range"))
+		}
 		h.ServeHTTP(w, r)
 	})
 }

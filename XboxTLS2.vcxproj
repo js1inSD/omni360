@@ -425,6 +425,8 @@
     <ClInclude Include="src\PhoneSignIn.h" />
     <ClInclude Include="src\qrcodegen.h" />
     <ClInclude Include="src\PcHelper.h" />
+    <ClInclude Include="src\ConsoleStatus.h" />
+    <ClInclude Include="src\LocalTransfer.h" />
     <ClInclude Include="src\SevenZip.h" />
     <ClInclude Include="src\HomebrewCatalog.h" />
     <ClInclude Include="src\SpeedTest.h" />
@@ -441,8 +443,10 @@
     <ClInclude Include="src\XblaTitles.h" />
     <ClInclude Include="src\InflateSource.h" />
     <ClInclude Include="src\DownloadQueue.h" />
+    <ClInclude Include="src\TransferMeter.h" />
     <ClInclude Include="src\SearchWorker.h" />
     <ClInclude Include="src\CoverArt.h" />
+    <ClInclude Include="src\ArabicExtraLetters.h" />
     <ClInclude Include="src\ArabicText.h" />
     <ClInclude Include="src\BoldBanner.h" />
     <ClInclude Include="stb\stb_truetype.h" />
@@ -457,11 +461,13 @@
     <ClInclude Include="src\RarHeaders.h" />
     <ClInclude Include="src\RarUnpack.h" />
     <ClInclude Include="dmc_unrar\dmc_unrar.c" />
+    <ClInclude Include="dmc_unrar\rar30_fast.h" />
     <ClInclude Include="dmc_unrar\xbox\intrin.h" />
     <ClInclude Include="src\parsing.h" />
     <ClInclude Include="src\settings.h" />
     <ClInclude Include="src\StfsParser.h" />
     <ClInclude Include="src\FolderGames.h" />
+    <ClInclude Include="src\MultiDisc.h" />
     <ClInclude Include="src\ScanProgress.h" />
     <ClInclude Include="src\Launch.h" />
     <ClInclude Include="src\Trainers.h" />
@@ -478,6 +484,7 @@
     <ClInclude Include="src\Wishlist.h" />
     <ClInclude Include="src\FolderBrowse.h" />
     <ClInclude Include="src\FtpServer.h" />
+    <ClInclude Include="src\FtpSite.h" />
     <ClInclude Include="src\FileJobs.h" />
     <ClInclude Include="src\TitleUpdates.h" />
     <ClInclude Include="src\XboxUnity.h" />
@@ -565,6 +572,8 @@
     <ClCompile Include="src\PhoneSignIn.cpp" />
     <ClCompile Include="src\qrcodegen.cpp" />
     <ClCompile Include="src\PcHelper.cpp" />
+    <ClCompile Include="src\ConsoleStatus.cpp" />
+    <ClCompile Include="src\LocalTransfer.cpp" />
     <ClCompile Include="src\SpeedTest.cpp" />
     <ClCompile Include="src\StoreCatalog.cpp" />
     <ClCompile Include="src\StoreArt.cpp" />
@@ -590,6 +599,7 @@
     <ClCompile Include="src\parsing.cpp" />
     <ClCompile Include="src\StfsParser.cpp" />
     <ClCompile Include="src\FolderGames.cpp" />
+    <ClCompile Include="src\MultiDisc.cpp" />
     <ClCompile Include="src\ScanProgress.cpp" />
     <ClCompile Include="src\Launch.cpp" />
     <ClCompile Include="src\Trainers.cpp" />

@@ -1,6 +1,8 @@
 #ifndef STFS_PARSER_H
 #define STFS_PARSER_H
 
+#include "MultiDisc.h"
+
 // Reads the metadata (Title ID, display name, embedded icon) directly out of
 // an installed Xbox 360 content package (STFS format: "CON "/"LIVE"/"PIRS"),
 // and enumerates installed titles from the console's own Content folder. This
@@ -64,6 +66,7 @@ struct InstalledDisc
     unsigned char number; // 1-based
     bool folder;
     unsigned long mediaId;
+    unsigned char hint; // DISC_HINT_* from the name, 0 if none
     char path[512];
 };
 
@@ -80,11 +83,12 @@ struct InstalledGame
     unsigned long mediaId;
     unsigned char discNumber;
     unsigned char discCount; // discs in its set, per the header
+    unsigned char discHint;  // Play / Install / Content from the name, else 0
 
     // A multi-disc game is one entry: packagePath its lowest disc found, the
-    // rest here, by number. malloc'd, NULL for none; FreeInstalledGames frees
-    // it. The scan lists each disc as an entry of its own; the library folds
-    // them together (MergeNewGames, main.cpp).
+    // rest here, by number. malloc'd, NULL for none. The scan lists each disc
+    // as an entry of its own; the library folds them together while Group
+    // multi-disc games is on (RebuildLibraryView, main.cpp).
     InstalledDisc *otherDiscs;
     int otherDiscCount;
 
@@ -124,6 +128,32 @@ inline unsigned long GameCoverKey(const InstalledGame &game)
 inline unsigned long GameArtKey(const InstalledGame &game)
 {
     return game.artKey != 0 ? game.artKey : game.titleId;
+}
+
+// The game as grouping sees it. It points into game, so it's good only as
+// long as game is.
+inline MultiDiscEntry DiscEntryOf(const InstalledGame &game)
+{
+    MultiDiscEntry entry;
+    entry.titleId = game.titleId;
+    entry.contentType = game.contentType;
+    entry.discNumber = game.discNumber;
+    entry.discCount = game.discCount;
+    entry.discHint = game.discHint;
+    entry.alone = false;
+    entry.displayName = game.displayName;
+    entry.path = game.packagePath;
+    return entry;
+}
+
+// Which disc it is, from its name or folder, where the header doesn't say.
+// The scans call it for each game they find.
+inline void NoteDiscFromName(InstalledGame &game)
+{
+    MultiDiscEntry entry = DiscEntryOf(game);
+    ApplyDiscNameFallback(&entry);
+    game.discNumber = entry.discNumber;
+    game.discHint = entry.discHint;
 }
 
 // Frees the images and disc lists held by games[0..count). Call before

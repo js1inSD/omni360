@@ -25,6 +25,7 @@ end-to-end on real hardware against a real 27-game library.
 #include "Keyboard.h"
 #include "StfsParser.h"
 #include "FolderGames.h"
+#include "MultiDisc.h"   // grouping multi-disc games, and which disc A starts
 #include "ScanProgress.h" // a library read's progress, issue #21
 #include "Launch.h"
 #include "Trainers.h" // the cheat picker
@@ -55,6 +56,8 @@ end-to-end on real hardware against a real 27-game library.
 #include "IndieInfo.h"    // IndieInfo: an indie game's
 #include "DiscWorker.h"
 #include "PcHelper.h"
+#include "ConsoleStatus.h"
+#include "LocalTransfer.h"
 #include "Wallpapers.h"
 #include "GameInstaller.h"
 #include "QueueState.h" // TakeRestoredTally, for the one line about last time
@@ -62,6 +65,7 @@ end-to-end on real hardware against a real 27-game library.
 #include "ConsoleModel.h" // OnBuiltInWifiNow: the Queue's Wi-Fi tip
 #include "ClockSync.h"   // SyncClock, StartClockSync
 #include "Profiles.h"    // ListProfiles, SignInProfile - auto sign-in
+#include "ProfileLook.h"
 #include "GameMarks.h"   // favourites and renamed games
 #include "Wishlist.h"    // the Store's wishlist (issue #84)
 #include "FolderBrowse.h" // drives and folders, for the folder picker
@@ -126,6 +130,8 @@ extern "C" LONG XexGetProcedureAddress(HANDLE module, DWORD ordinal, PVOID *outA
 #define LIBRARY_VIEW_KEY "library-view: "  // small, medium (unset), large or list - the View button's
 #define LIBRARY_SORT_KEY "library-sort: "  // name (unset), played, added, released or size - Games' Sort
 #define LIBRARY_SORT_REVERSED_KEY "library-sort-reversed: " // yes, or unset: that sort the other way round
+#define SIDEBAR_KINDS_KEY "sidebar-game-kinds: " // yes, or unset: Games' kinds listed under it in the sidebar (#160)
+static bool g_sidebarKinds = false; // that setting, read with the sort (ReadLibrarySort)
 #define HOME_VIEW_KEY "home-view: "        // recent (unset), games or all - Home's row
 #define CAROUSEL_STYLE_KEY "carousel-style: " // default (unset) or nxe - how Home's carousel looks
 #define INSTALL_TYPE_KEY "install-type: "   // "folder" copies a game's files out rather than making a GOD package - Store and disc installs
@@ -152,6 +158,7 @@ extern "C" LONG XexGetProcedureAddress(HANDLE module, DWORD ordinal, PVOID *outA
 #define SIGN_IN_KEY "sign-in-at-start: "    // a profile's offline XUID in hex, signed in at start when nobody is; "ask" for the sign-in screen (#33); "off" or absent for none
 #define LIVE_SIGN_IN_KEY "sign-in-to-live: " // "yes": at start, after the local sign-in, show the online sign-in (Insignia/stealth, #29); "off" or absent for local only
 #define AUTOSCAN_KEY "library-autoscan: "
+#define GROUP_MULTIDISC_KEY "group-multidisc: " // "off" lists every disc; on unless turned off
 #define GAMES_ASK_KEY "games-ask: "              // "yes": Store downloads and disc installs ask which games folder (#50)
 #define ADDONS_FOLLOW_KEY "addons-follow-game: " // "yes": a game's DLC and updates go to its drive (#50)
 #define SETUP_KEY "setup: "             // first setup: the step it got to, or "done" (RunFirstSetup)
@@ -370,12 +377,18 @@ static void CanonicalDriveCase(char *path)
 // a frame on Home while wallpapers and the library were being read. Read
 // again after SetSettingsValue or WriteSettingsLines rewrites it. A lock, as
 // a worker could ask too.
+static bool IsLookSetting(const char *line);
+// Empty for signed-out use. Protected by the settings cache lock.
+static std::string g_lookOwner;
+static unsigned long long g_lookXuid = 0; // UI thread only
+
 struct SettingsCache
 {
     CRITICAL_SECTION lock;
     bool read;
     bool exists;
-    std::string text;
+    std::string text; // raw settings.txt (all profiles)
+    std::string view; // effective settings for the active profile
     SettingsCache() : read(false), exists(false) { InitializeCriticalSection(&lock); }
 };
 static SettingsCache g_settingsCache;
@@ -389,6 +402,7 @@ static void ForgetSettingsCache()
     g_settingsCache.read = false;
     g_settingsCache.exists = false;
     g_settingsCache.text.clear();
+    g_settingsCache.view.clear();
     LeaveCriticalSection(&g_settingsCache.lock);
 }
 
@@ -418,9 +432,10 @@ static bool OpenSettings(SettingsIn &in)
                 g_settingsCache.text.append(chunk, got);
             fclose(fd);
         }
+        g_settingsCache.view = ProfileLook::View(g_settingsCache.text, g_lookOwner, IsLookSetting);
     }
     const bool exists = g_settingsCache.exists;
-    in.text = g_settingsCache.text;
+    in.text = g_settingsCache.view;
     in.at = 0;
     LeaveCriticalSection(&g_settingsCache.lock);
     return exists;
@@ -441,6 +456,22 @@ static bool SettingsGets(char *line, int size, SettingsIn *in)
             break;
     }
     line[n] = '\0';
+    return true;
+}
+
+// One whole logical line of the settings copy, exactly as stored (including
+// CR, NUL bytes and very long lines). SettingsGets keeps fgets's fixed-size
+// split for the reading helpers; rewrites use this so unknown or malformed
+// lines are never split, shortened or lost.
+static bool SettingsGetsWholeLine(std::string &line, SettingsIn *in)
+{
+    line.clear();
+    if (in == NULL || in->at >= in->text.size())
+        return false;
+    const size_t start = in->at;
+    const size_t nl = in->text.find('\n', start);
+    in->at = (nl == std::string::npos) ? in->text.size() : nl + 1;
+    line.assign(in->text, start, in->at - start);
     return true;
 }
 
@@ -3959,6 +3990,16 @@ static bool AutoScanOn()
     return _stricmp(value, "off") != 0;
 }
 
+// Settings → Library → Group multi-disc games. On unless settings.txt says
+// off. Saved as off or yes, like AutoScan: GetSettingsPath ignores a value
+// shorter than 3 characters, so 0 or 1 would read back as the default.
+static bool GroupMultiDiscOn()
+{
+    char value[16];
+    GetSettingsPath(GROUP_MULTIDISC_KEY, "yes", value, sizeof(value));
+    return MultiDiscGroupingSettingOn(value);
+}
+
 // Ask each time, beside Games under "Where new things go" (issue #50): Store
 // downloads and disc installs ask which games folder to use. Off unless set.
 static bool GamesAskOn()
@@ -4237,19 +4278,25 @@ static void BeginSettingsBatch()
 static bool CommitSettings(const std::string &contents)
 {
     EnterCriticalSection(&g_settingsCache.lock);
+    // Transform the effective view back into the raw, all-profile document.
+    // Batch writes keep both copies so nested setting reads see their edits.
+    SettingsIn current;
+    OpenSettings(current);
+    const std::string raw = ProfileLook::Merge(g_settingsCache.text, contents, g_lookOwner, IsLookSetting);
     if (g_settingsBatch > 0)
     {
         g_settingsCache.read = true;
         g_settingsCache.exists = true;
-        g_settingsCache.text = contents;
+        g_settingsCache.text = raw;
+        g_settingsCache.view = contents;
         g_settingsBatchChanged = true;
         LeaveCriticalSection(&g_settingsCache.lock);
         ForgetFoldersSeen(); // a folder may have been added
         return true;
     }
-    LeaveCriticalSection(&g_settingsCache.lock);
-    const bool ok = WriteSettingsFile(contents);
+    const bool ok = WriteSettingsFile(raw);
     ForgetSettingsCache(); // read again, whatever it now holds
+    LeaveCriticalSection(&g_settingsCache.lock);
     return ok;
 }
 
@@ -4264,11 +4311,14 @@ static bool EndSettingsBatch()
         g_settingsBatchChanged = false;
         write = true;
     }
-    LeaveCriticalSection(&g_settingsCache.lock);
     if (!write)
+    {
+        LeaveCriticalSection(&g_settingsCache.lock);
         return true;
+    }
     const bool ok = WriteSettingsFile(contents);
     ForgetSettingsCache();
+    LeaveCriticalSection(&g_settingsCache.lock);
     return ok;
 }
 
@@ -4686,12 +4736,23 @@ struct LibraryFolders
     char paths[MAX_LIBRARY_FOLDERS][MAX_TEXT_LENGTH];
     int depths[MAX_LIBRARY_FOLDERS];
     LibraryFolderSource sources[MAX_LIBRARY_FOLDERS];
+    bool groupDiscs; // Group multi-disc games, as it was when the read began
 };
 
 struct Library
 {
-    InstalledGame *games; // MAX_INSTALLED_GAMES entries, allocated once
+    // What everything shows: a multi-disc game is one entry while Group
+    // multi-disc games is on. Made from rawGames by RebuildLibraryView, at
+    // the size it needs; the pictures in it are rawGames'. NULL until then.
+    InstalledGame *games;
     int count;
+    bool grouped; // whether it was made with the setting on
+
+    // What the drives hold, each disc an entry of its own, so turning the
+    // setting on or off doesn't read them again. MAX_INSTALLED_GAMES
+    // entries, allocated once.
+    InstalledGame *rawGames;
+    int rawCount;
 
     // The folders it was read from, and how many games each added.
     LibraryFolders folders;
@@ -5690,6 +5751,7 @@ static void ReleaseEdition(const StoreRelease *release, char *out, size_t outSiz
 
 static bool EnsureAuthHeader(bool &haveAuth, char *authHeader, unsigned long long authHeaderSize);
 static void FormatTransferNumbers(const QueueJobSnapshot &job, char *out, size_t outSize);
+static void FormatSpeed(unsigned long long bytesPerSec, char *out, size_t outSize);
 
 // archive.org needs the keys, which main holds.
 struct TitleUpdateAuth
@@ -5876,8 +5938,9 @@ static void ShowOnlineTitleUpdates(unsigned long titleId, const char *gameName, 
             if (_stricmp(unity[i].contentId, installed[j].contentId) == 0)
             {
                 have[i] = true;
-                if (installed[j].number != unity[i].version)
-                    RememberTitleUpdateNumber(unity[i].contentId, unity[i].version);
+                // installed[j].number can come from the header's name rather
+                // than numbers.txt; RememberTitleUpdateNumber checks the file.
+                RememberTitleUpdateNumber(unity[i].contentId, unity[i].version);
             }
         }
     }
@@ -6146,14 +6209,15 @@ static unsigned long long GameSortBytes(const InstalledGame &game, const Storage
 // theirs: where it is - each disc's, for a set - its size where Storage has
 // counted it, its title and media IDs, and Open in file manager. Behind Y,
 // so the page itself stays clean.
-#define MAX_DISCS_SHOWN 6
+#define MAX_DISCS_SHOWN 8
 static void ShowGameDetails(const InstalledGame &game, const char *shown)
 {
-    enum { MAX_ROWS = 3 + MAX_DISCS_SHOWN + 4 };
+    enum { MAX_ROWS = 3 + MAX_DISCS_SHOWN * 2 + 4 };
     const char *labels[MAX_ROWS];
     const char *notes[MAX_ROWS];
     int kinds[MAX_ROWS];
     static char discLabels[MAX_DISCS_SHOWN][32];
+    static char mediaNotes[MAX_DISCS_SHOWN][16];
     char size[24] = "", titleText[16] = "", mediaText[16] = "";
     static char folder[512];
     int rows = 0;
@@ -6180,12 +6244,27 @@ static void ShowGameDetails(const InstalledGame &game, const char *shown)
     else
         notes[rows] = game.packagePath;
     kinds[rows++] = ALERT_ROW_INFO;
+    if (set && game.mediaId != 0)
+    {
+        _snprintf(mediaNotes[0], sizeof(mediaNotes[0]), "%08lX", game.mediaId);
+        labels[rows] = Tr(STR_ADDON_MEDIA_ID);
+        notes[rows] = mediaNotes[0];
+        kinds[rows++] = ALERT_ROW_INFO;
+    }
     for (int d = 0; d < game.otherDiscCount && d + 1 < MAX_DISCS_SHOWN; ++d)
     {
-        TrFormat(discLabels[d + 1], sizeof(discLabels[d + 1]), STR_GAME_DETAILS_DISC, TrNum(game.otherDiscs[d].number));
+        const int number = game.otherDiscs[d].number;
+        TrFormat(discLabels[d + 1], sizeof(discLabels[d + 1]), STR_GAME_DETAILS_DISC, TrNum(number > 0 ? number : d + 2));
         labels[rows] = discLabels[d + 1];
         notes[rows] = game.otherDiscs[d].path;
         kinds[rows++] = ALERT_ROW_INFO;
+        if (game.otherDiscs[d].mediaId != 0)
+        {
+            _snprintf(mediaNotes[d + 1], sizeof(mediaNotes[d + 1]), "%08lX", game.otherDiscs[d].mediaId);
+            labels[rows] = Tr(STR_ADDON_MEDIA_ID);
+            notes[rows] = mediaNotes[d + 1];
+            kinds[rows++] = ALERT_ROW_INFO;
+        }
     }
     // Its size, where Storage has counted it - or an indie game's, read now.
     {
@@ -6210,7 +6289,7 @@ static void ShowGameDetails(const InstalledGame &game, const char *shown)
         notes[rows] = titleText;
         kinds[rows++] = ALERT_ROW_INFO;
     }
-    if (game.mediaId != 0) // an Original Xbox game's is always 0
+    if (!set && game.mediaId != 0) // an Original Xbox game's is always 0
     {
         _snprintf(mediaText, sizeof(mediaText), "%08lX", game.mediaId);
         labels[rows] = Tr(STR_ADDON_MEDIA_ID);
@@ -6252,7 +6331,8 @@ static void ManageTitleUpdatesHeld(unsigned long titleId, const char *gameName, 
                                    unsigned long mediaId, TitleUpdateAuth &auth)
 {
     static InstalledTitleUpdate updates[MAX_TITLE_UPDATES];
-    static char notes[MAX_TITLE_UPDATES][48];
+    static char numbered[MAX_TITLE_UPDATES][48];
+    static char notes[MAX_TITLE_UPDATES][64];
     const char *labels[MAX_TITLE_UPDATES + 1];
     const char *rowNotes[MAX_TITLE_UPDATES + 1];
     int icons[MAX_TITLE_UPDATES + 1];
@@ -6278,13 +6358,28 @@ static void ManageTitleUpdatesHeld(unsigned long titleId, const char *gameName, 
             }
             if (updates[i].number > 0)
             {
-                TrFormat(notes[i], sizeof(notes[i]), STR_TU_NUMBERED, TrNum((long)updates[i].number));
-                notes[i][sizeof(notes[i]) - 1] = '\0';
-                labels[i] = notes[i];
+                TrFormat(numbered[i], sizeof(numbered[i]), STR_TU_NUMBERED, TrNum((long)updates[i].number));
+                numbered[i][sizeof(numbered[i]) - 1] = '\0';
+                labels[i] = numbered[i];
             }
             else
                 labels[i] = name[0] != '\0' ? name : Tr(STR_TU_UNNAMED);
-            rowNotes[i] = NULL;
+            // Its size, and the header's version where the label doesn't say
+            // which it is: with no number they're all "Title Update" (issue
+            // #208), and two releases' #3s are both "Title Update 3".
+            bool sayVersion = updates[i].number == 0;
+            for (int j = 0; j < count && !sayVersion; ++j)
+                sayVersion = j != i && updates[j].number == updates[i].number;
+            char size[24] = "", version[40] = "";
+            FormatBytes(updates[i].size, size, sizeof(size));
+            if (sayVersion)
+            {
+                TrFormat(version, sizeof(version), STR_HOMEBREW_VERSION, TrNum((long)updates[i].version));
+                version[sizeof(version) - 1] = '\0';
+            }
+            _snprintf(notes[i], sizeof(notes[i]), "%s%s%s", version, sayVersion ? "  \xC2\xB7  " : "", size);
+            notes[i][sizeof(notes[i]) - 1] = '\0';
+            rowNotes[i] = notes[i];
             icons[i] = updates[i].on ? UI_ICON_CHECK : UI_ICON_FILE;
             if (updates[i].on)
                 onCount++;
@@ -6316,7 +6411,12 @@ static void ManageTitleUpdatesHeld(unsigned long titleId, const char *gameName, 
         const InstalledTitleUpdate u = updates[picked];
         char size[24] = "", detail[128];
         FormatBytes(u.size, size, sizeof(size));
-        TrFormat(detail, sizeof(detail), STR_TU_DETAIL, TrNum((long)u.version), size, u.drive);
+        // When the heading names the update's number, leave out u.version: the
+        // header's field can be another number (GTA V's #27 carries 9).
+        if (u.number != 0)
+            _snprintf(detail, sizeof(detail), "%s  \xC2\xB7  %s", size, u.drive);
+        else
+            TrFormat(detail, sizeof(detail), STR_TU_DETAIL, TrNum((long)u.version), size, u.drive);
         detail[sizeof(detail) - 1] = '\0';
         const char *actions[3] = { Tr(u.on ? STR_TU_TURN_OFF : STR_TU_TURN_ON), Tr(STR_ADDON_OPEN_IN_FILES),
                                    Tr(STR_FILES_DELETE) };
@@ -6881,6 +6981,9 @@ static void ManageDlc(unsigned long titleId, const char *gameName, const char *e
 // Goes up with every scan on the UI thread, so a scan startup left running
 // behind the library can tell it's been overtaken.
 static int g_libraryGeneration = 0;
+// ...and how many times it was read from the drive, which grouping its discs
+// another way isn't: a read still going then stays good.
+static int g_libraryReads = 0;
 
 // ---------------------------------------------------------------------------
 // Favourites and renames, per library game
@@ -6933,6 +7036,8 @@ static void ReadLibrarySort()
             g_librarySort = i;
     GetSettingsPath(LIBRARY_SORT_REVERSED_KEY, "", value, sizeof(value));
     g_librarySortReversed = _stricmp(value, "yes") == 0;
+    GetSettingsPath(SIDEBAR_KINDS_KEY, "", value, sizeof(value));
+    g_sidebarKinds = _stricmp(value, "yes") == 0;
 }
 
 static const char *g_shownNames[MAX_INSTALLED_GAMES]; // a rename, or NULL
@@ -6960,6 +7065,24 @@ enum LibraryFilter
     LIBRARY_FILTER_HIDDEN, // the hidden games, whatever their kind: offered last, while there are any
     LIBRARY_FILTER_COUNT
 };
+
+// View's "More games in the sidebar" (issue #160): each kind of game the
+// library has, as an entry under Games in the sidebar - Games with that
+// filter. Nothing leaves the sidebar for them. g_kindCount is each filter's
+// games this frame (UpdateLibraryFilters), g_kindTypes how many kinds have
+// any: with only one, the entries would only repeat Games.
+static int g_kindCount[LIBRARY_FILTER_COUNT];
+static int g_kindTypes = 0;
+
+static bool IsKindSidebarPage(ShellPage page)
+{
+    return page >= SHELL_PAGE_GAMES_360 && page <= SHELL_PAGE_GAMES_INDIE;
+}
+
+static int KindPageFilter(ShellPage page)
+{
+    return LIBRARY_FILTER_360 + (page - SHELL_PAGE_GAMES_360);
+}
 static int g_filterOrder[MAX_INSTALLED_GAMES]; // the chosen kind's games, as library indexes
 
 // Games' search (BACK on the grid): what was typed, and the games showing
@@ -7238,29 +7361,9 @@ static bool IsSetDisc(const InstalledGame &game)
     return game.discCount > 1 && game.discNumber >= 1;
 }
 
-// The disc of game's set numbered number: its media ID into mediaId. False
-// if the game hasn't got that disc.
-static bool GameHasDisc(const InstalledGame &game, unsigned char number, unsigned long *mediaId)
-{
-    if (game.discNumber == number)
-    {
-        *mediaId = game.mediaId;
-        return true;
-    }
-    for (int d = 0; d < game.otherDiscCount; ++d)
-    {
-        if (game.otherDiscs[d].number == number)
-        {
-            *mediaId = game.otherDiscs[d].mediaId;
-            return true;
-        }
-    }
-    return false;
-}
-
 // Disc into game's list of other discs, kept in order by number.
 static bool AddOtherDisc(InstalledGame &game, unsigned char number, bool folder, unsigned long mediaId,
-                         const char *path)
+                         unsigned char hint, const char *path)
 {
     InstalledDisc *grown =
         (InstalledDisc *)realloc(game.otherDiscs, (game.otherDiscCount + 1) * sizeof(InstalledDisc));
@@ -7278,6 +7381,7 @@ static bool AddOtherDisc(InstalledGame &game, unsigned char number, bool folder,
     disc.number = number;
     disc.folder = folder;
     disc.mediaId = mediaId;
+    disc.hint = hint;
     _snprintf(disc.path, sizeof(disc.path), "%s", path);
     disc.path[sizeof(disc.path) - 1] = '\0';
     game.otherDiscCount++;
@@ -7286,36 +7390,35 @@ static bool AddOtherDisc(InstalledGame &game, unsigned char number, bool folder,
 
 // Another disc of game's set into it. The game's own path stays its lowest
 // disc - the one Play starts first - so a lower one found later takes its
-// place, and the one it had joins the others. disc is freed either way.
-static void FoldDisc(InstalledGame &game, InstalledGame &disc)
+// place, and the one it had joins the others.
+static void FoldDisc(InstalledGame &game, const InstalledGame &disc)
 {
     if (disc.discNumber > game.discNumber)
     {
-        AddOtherDisc(game, disc.discNumber, disc.folder, disc.mediaId, disc.packagePath);
+        AddOtherDisc(game, disc.discNumber, disc.folder, disc.mediaId, disc.discHint, disc.packagePath);
     }
-    else if (AddOtherDisc(game, game.discNumber, game.folder, game.mediaId, game.packagePath))
+    else if (AddOtherDisc(game, game.discNumber, game.folder, game.mediaId, game.discHint, game.packagePath))
     {
         game.discNumber = disc.discNumber;
         game.mediaId = disc.mediaId;
+        game.discHint = disc.discHint;
         game.folder = disc.folder;
         game.contentType = disc.contentType;
         memcpy(game.packagePath, disc.packagePath, sizeof(game.packagePath));
         memcpy(game.displayName, disc.displayName, sizeof(game.displayName));
     }
-    // Its pictures, where the game hasn't any.
-    if (game.titleThumbnail == NULL && disc.titleThumbnail != NULL)
+    // Its pictures, where the game hasn't any - shared, not taken: they're
+    // the disc's own entry's (Library).
+    if (game.titleThumbnail == NULL)
     {
         game.titleThumbnail = disc.titleThumbnail;
         game.titleThumbnailSize = disc.titleThumbnailSize;
-        disc.titleThumbnail = NULL;
     }
-    if (game.contentThumbnail == NULL && disc.contentThumbnail != NULL)
+    if (game.contentThumbnail == NULL)
     {
         game.contentThumbnail = disc.contentThumbnail;
         game.contentThumbnailSize = disc.contentThumbnailSize;
-        disc.contentThumbnail = NULL;
     }
-    FreeInstalledGames(&disc, 1);
 }
 
 // Whether a folder game's folder is a content-type folder (00007000): an
@@ -7332,13 +7435,14 @@ static bool InContentTypeFolder(const char *path)
     return true;
 }
 
-// The games found at lib.games[from..from+found), folded into the list: each
-// is one of three things to what's listed before it.
-//  - Another disc of a multi-disc game listed (same title, both discs of a
-//    set, a disc number it hasn't got): one game, its discs picked at Play.
+// The games found at lib.rawGames[from..from+found), without the ones that
+// are copies of something listed before them.
 //  - A second copy of one listed (same title, release and disc, kept the same
 //    way - copied to a USB drive, say): the first found stands. Kept the same
-//    way: both packages, or both folder games in folders of the same name.
+//    way: both packages, or both folder games in folders of the same name -
+//    or any way at all, for a disc whose header says it's one of a set.
+//  - Another disc of a multi-disc game is an entry of its own here:
+//    RebuildLibraryView makes them one game, its discs picked at Play.
 //  - Anything else is a game of its own, title ID shared or not: GTA IV and
 //    Episodes from Liberty City are one title, and a modded copy of a game
 //    can carry the original's ID. Issue #35. So can a patched one kept as a
@@ -7385,7 +7489,7 @@ static int MergeNewGames(Library &lib, int from, int found)
     int kept = from;
     for (int i = from; i < from + found; ++i)
     {
-        InstalledGame &game = lib.games[i];
+        InstalledGame &game = lib.rawGames[i];
         bool gone = false;
         // Without a title ID, or a 360 executable without a media ID - homebrew,
         // mostly - there's nothing to tell one from another by: each is its
@@ -7397,27 +7501,12 @@ static int MergeNewGames(Library &lib, int from, int found)
         const bool contentFolderGame = game.folder && InContentTypeFolder(game.packagePath);
         for (int j = 0; j < kept && !gone && !noIds && !contentFolderGame; ++j)
         {
-            InstalledGame &listed = lib.games[j];
+            InstalledGame &listed = lib.rawGames[j];
             if (listed.titleId != game.titleId || (listed.folder && InContentTypeFolder(listed.packagePath)))
                 continue;
-            unsigned long mediaId = 0;
-            if (IsSetDisc(listed) && IsSetDisc(game))
-            {
-                if (!GameHasDisc(listed, game.discNumber, &mediaId))
-                {
-                    dprintf("  %s -> disc %u of %s\n", game.packagePath, (unsigned)game.discNumber,
-                            listed.packagePath);
-                    FoldDisc(listed, game);
-                    gone = true;
-                }
-                else if (mediaId == game.mediaId)
-                {
-                    FreeInstalledGames(&game, 1);
-                    gone = true;
-                }
-            }
-            else if (listed.mediaId == game.mediaId && listed.discNumber == game.discNumber &&
-                     KeptTheSameWay(listed, game))
+            if (listed.mediaId == game.mediaId && listed.discNumber == game.discNumber &&
+                ((IsSetDisc(listed) && IsSetDisc(game)) ||
+                 (listed.discHint == game.discHint && KeptTheSameWay(listed, game))))
             {
                 FreeInstalledGames(&game, 1);
                 gone = true;
@@ -7426,46 +7515,18 @@ static int MergeNewGames(Library &lib, int from, int found)
         if (gone)
             continue;
         if (kept != i)
-            lib.games[kept] = game;
+            lib.rawGames[kept] = game;
         kept++;
     }
-    lib.count = kept;
+    lib.rawCount = kept;
     return kept - from;
 }
 
 // "Grand Theft Auto V Disc 1" as "Grand Theft Auto V", for a game whose
-// discs are one tile: a trailing "Disc 1", "- Disc 1", "(Disc 1)",
-// "[Disc 1]", "DVD1" or "CD 1" goes. Unchanged if it would leave nothing.
+// discs are one tile.
 static void DropDiscFromName(char *name)
 {
-    size_t len = strlen(name);
-    if (len > 0 && (name[len - 1] == ')' || name[len - 1] == ']'))
-        len--;
-    size_t end = len;
-    while (end > 0 && name[end - 1] >= '0' && name[end - 1] <= '9')
-        end--;
-    if (end == len)
-        return; // no number
-    while (end > 0 && (name[end - 1] == ' ' || name[end - 1] == '_' || name[end - 1] == '-'))
-        end--;
-    static const char *const words[] = { "disc", "disk", "dvd", "cd" };
-    size_t word = 0;
-    for (int w = 0; w < 4 && word == 0; ++w)
-    {
-        const size_t n = strlen(words[w]);
-        if (end >= n && _strnicmp(name + end - n, words[w], n) == 0 &&
-            (end == n || !isalnum((unsigned char)name[end - n - 1])))
-            word = n;
-    }
-    if (word == 0)
-        return;
-    end -= word;
-    if (end > 0 && (name[end - 1] == '(' || name[end - 1] == '['))
-        end--;
-    while (end > 0 && (name[end - 1] == ' ' || name[end - 1] == '-' || name[end - 1] == '_' || name[end - 1] == ','))
-        end--;
-    if (end > 0)
-        name[end] = '\0';
+    StripDiscSuffix(name);
 }
 
 
@@ -7475,63 +7536,122 @@ static int ScanLibraryFolder(Library &lib, const char *path, int depth)
 {
     int added = 0;
     const double start = ImageTimerMs();
-    int found = EnumerateInstalledGames(path, lib.games + lib.count, MAX_INSTALLED_GAMES - lib.count, dprintf);
-    found = NameIndieGames(lib.games + lib.count, found);
+    int found = EnumerateInstalledGames(path, lib.rawGames + lib.rawCount, MAX_INSTALLED_GAMES - lib.rawCount, dprintf);
+    found = NameIndieGames(lib.rawGames + lib.rawCount, found);
     if (found > 0)
-        added += MergeNewGames(lib, lib.count, found);
+        added += MergeNewGames(lib, lib.rawCount, found);
     const double packagesDone = ImageTimerMs();
-    found = EnumerateFolderGames(path, lib.games + lib.count, MAX_INSTALLED_GAMES - lib.count, depth, dprintf);
+    found = EnumerateFolderGames(path, lib.rawGames + lib.rawCount, MAX_INSTALLED_GAMES - lib.rawCount, depth, dprintf);
     // Packages kept in folders a game (Games\Xbox 360\Halo 3\4D5307E6\...)
     // come back from the folder scan too: indie ones are named here as the
     // Content folder's are. Folder games are left as they are.
-    found = NameIndieGames(lib.games + lib.count, found);
+    found = NameIndieGames(lib.rawGames + lib.rawCount, found);
     if (found > 0)
-        added += MergeNewGames(lib, lib.count, found);
+        added += MergeNewGames(lib, lib.rawCount, found);
     dprintf("[timing] scan %s (depth %d): packages %.1f + folder games %.1f ms (%d games)\n", path, depth,
             packagesDone - start, ImageTimerMs() - packagesDone, added);
     return added;
 }
 
-// The library's folders read into the list, named and sorted. Nothing drawn
-// and nothing asked of the UI, so startup runs it on a thread of its own
-// while the loading screen animates, or behind the library kept from last
-// time; the icons made from the old list must already be released.
-// folders is a copy, for a read on another thread: Settings can change the
-// list meanwhile.
-static void ReadLibrary(Library &lib, const LibraryFolders &folders)
+// Empties the view: its lists of discs. Its pictures are rawGames'.
+static void FreeLibraryView(Library &lib)
 {
-    FreeInstalledGames(lib.games, lib.count);
+    for (int i = 0; i < lib.count; ++i)
+        free(lib.games[i].otherDiscs);
+    free(lib.games);
+    lib.games = NULL;
     lib.count = 0;
-    memset(lib.folderFound, 0, sizeof(lib.folderFound));
-    memcpy(&lib.folders, &folders, sizeof(lib.folders));
+}
 
-    // Each folder in turn. A game in two of them - copied to a USB drive,
-    // say - is listed once, from the first; a multi-disc game's discs are
-    // one game wherever they are (MergeNewGames). The list has each folder
-    // once.
-    ScanProgressBegin(folders.count);
-    for (int p = 0; p < folders.count && lib.count < MAX_INSTALLED_GAMES; ++p)
+// Empties the library, keeping rawGames' room for the next read.
+static void EmptyLibrary(Library &lib)
+{
+    FreeLibraryView(lib);
+    FreeInstalledGames(lib.rawGames, lib.rawCount);
+    lib.rawCount = 0;
+}
+
+// lib.games made again from lib.rawGames, named and sorted: a multi-disc
+// game's discs as one entry when group is set, else each on its own, named
+// for its disc. Nothing is read from the drive. The icons made from the old
+// list must already be released, as they're kept by position.
+static void RebuildLibraryView(Library &lib, bool group)
+{
+    const double start = ImageTimerMs();
+    FreeLibraryView(lib);
+    lib.grouped = group;
+    const int discs = lib.rawCount;
+    if (discs == 0)
+        return;
+
+    lib.games = (InstalledGame *)malloc(sizeof(InstalledGame) * discs);
+    MultiDiscEntry *entries = (MultiDiscEntry *)malloc(sizeof(MultiDiscEntry) * discs);
+    int *set = (int *)malloc(sizeof(int) * discs * 3);
+    if (lib.games == NULL || entries == NULL || set == NULL)
     {
-        ScanProgressFolder(p, folders.paths[p], lib.count);
-        lib.folderFound[p] = ScanLibraryFolder(lib, folders.paths[p], folders.depths[p]);
-        dprintf("Found %d installed games under %s\n", lib.folderFound[p], folders.paths[p]);
+        dprintf("[library] out of memory for a list of %d games\n", discs);
+        free(lib.games);
+        free(entries);
+        free(set);
+        lib.games = NULL;
+        return;
+    }
+    int *shownAt = set + discs;   // where the first disc of each set is in lib.games
+    int *setOf = shownAt + discs; // the set each entry of lib.games is
+    for (int i = 0; i < discs; ++i)
+    {
+        entries[i] = DiscEntryOf(lib.rawGames[i]);
+        // An extracted game left in a content folder is a mod installed
+        // beside its original (issue #46), not a disc of it.
+        entries[i].alone = lib.rawGames[i].folder && InContentTypeFolder(lib.rawGames[i].packagePath);
+    }
+    MultiDiscAssignSets(entries, discs, set);
+
+    for (int i = 0; i < discs; ++i)
+    {
+        const InstalledGame &disc = lib.rawGames[i];
+        if (group && set[i] != i)
+        {
+            InstalledGame &game = lib.games[shownAt[set[i]]];
+            dprintf("  %s -> disc %u of %s\n", disc.packagePath, (unsigned)disc.discNumber, game.packagePath);
+            FoldDisc(game, disc);
+            continue;
+        }
+        shownAt[i] = lib.count;
+        setOf[lib.count] = set[i];
+        lib.games[lib.count] = disc;
+        lib.games[lib.count].otherDiscs = NULL;
+        lib.games[lib.count].otherDiscCount = 0;
+        lib.count++;
     }
 
     // A folder game is named for its folder, which may be anything - the
     // bundled list's name, or the Store's, where they have it. Not when
     // another game shares its title ID: the two are different games (a
     // modded copy, say), and the folder's name is what tells them apart.
-    const double namingStart = ImageTimerMs();
     for (int i = 0; i < lib.count; ++i)
     {
         InstalledGame &game = lib.games[i];
         if (game.otherDiscCount > 0)
             DropDiscFromName(game.displayName);
         if (!game.folder)
+        {
+            // An Arcade game the Store has from an item of its own - one
+            // that never came out - can carry its working title inside its
+            // package: GoldenEye 007's says only "Bean". The Store's name,
+            // which is what was installed.
+            const XblaGame *arcade = XblaGameByTitleId(game.titleId);
+            if (arcade != NULL && arcade->item > 0 && game.contentType == arcade->contentType)
+            {
+                _snprintf(game.displayName, sizeof(game.displayName), "%s", arcade->name);
+                game.displayName[sizeof(game.displayName) - 1] = '\0';
+            }
             continue;
+        }
+        // Its own other discs, listed apart, aren't another game.
         bool shared = false;
-        for (int j = 0; j < lib.count && !shared; ++j)
-            shared = j != i && lib.games[j].titleId == game.titleId;
+        for (int j = 0; j < discs && !shared; ++j)
+            shared = entries[j].titleId == game.titleId && set[j] != setOf[i];
         // An extracted game in a content folder (a modded Rock Band 3, issue
         // #46) would be named for that folder, 00007000: always the title's
         // name instead - marked as the extracted one beside another entry.
@@ -7549,6 +7669,27 @@ static void ReadLibrary(Library &lib, const LibraryFolders &folders)
         game.displayName[sizeof(game.displayName) - 1] = '\0';
     }
 
+    // Discs listed apart nearly always have one name between them.
+    for (int i = 0; !group && i < discs; ++i)
+    {
+        if (set[i] == i)
+            continue;
+        const int both[2] = { set[i], i };
+        for (int b = 0; b < 2; ++b)
+        {
+            InstalledGame &game = lib.games[both[b]]; // one entry a disc: the same places as rawGames
+            DiscNameInfo info;
+            ParseDiscName(game.displayName, &info);
+            const size_t used = strlen(game.displayName);
+            if (info.hadSuffix || game.discNumber == 0 || used + 12 > sizeof(game.displayName))
+                continue;
+            _snprintf(game.displayName + used, sizeof(game.displayName) - used, " (Disc %u)",
+                      (unsigned)game.discNumber);
+        }
+    }
+    free(entries);
+    free(set);
+
     // Sorted here rather than inside EnumerateInstalledGames - that
     // function's job is to walk the filesystem, and leaving presentation order
     // to the caller keeps it that way. Everything downstream (the installed
@@ -7556,12 +7697,40 @@ static void ReadLibrary(Library &lib, const LibraryFolders &folders)
     // else has to know it happened.
     if (lib.count > 1)
         qsort(lib.games, lib.count, sizeof(InstalledGame), CompareGamesByName);
+    dprintf("[timing] library list: %d games from %d discs, grouped, named and sorted in %.1f ms\n", lib.count, discs,
+            ImageTimerMs() - start);
+}
+
+// The library's folders read into the list, named and sorted. Nothing drawn
+// and nothing asked of the UI, so startup runs it on a thread of its own
+// while the loading screen animates, or behind the library kept from last
+// time; the icons made from the old list must already be released.
+// folders is a copy, for a read on another thread: Settings can change the
+// list meanwhile.
+static void ReadLibrary(Library &lib, const LibraryFolders &folders)
+{
+    EmptyLibrary(lib);
+    memset(lib.folderFound, 0, sizeof(lib.folderFound));
+    memcpy(&lib.folders, &folders, sizeof(lib.folders));
+
+    // Each folder in turn. A game in two of them - copied to a USB drive,
+    // say - is listed once, from the first; a multi-disc game's discs are
+    // one game wherever they are (RebuildLibraryView). The list has each
+    // folder once.
+    ScanProgressBegin(folders.count);
+    for (int p = 0; p < folders.count && lib.rawCount < MAX_INSTALLED_GAMES; ++p)
+    {
+        ScanProgressFolder(p, folders.paths[p], lib.rawCount);
+        lib.folderFound[p] = ScanLibraryFolder(lib, folders.paths[p], folders.depths[p]);
+        dprintf("Found %d installed games under %s\n", lib.folderFound[p], folders.paths[p]);
+    }
+
+    RebuildLibraryView(lib, folders.groupDiscs);
 
     dprintf("Found %d installed games in %d folder(s)\n", lib.count, folders.count);
-    if (lib.count >= MAX_INSTALLED_GAMES)
+    if (lib.rawCount >= MAX_INSTALLED_GAMES)
         dprintf("[library] full: %d games is the most it lists, so the rest of the folders above weren't all read\n",
                 MAX_INSTALLED_GAMES);
-    dprintf("[timing] scan: names + sort %.1f ms\n", ImageTimerMs() - namingStart);
     ScanProgressEnd();
 }
 
@@ -7590,6 +7759,7 @@ static void BuildLibraryFolders(const char *gamesPath)
     ReadMoreGamesPaths();
     LibraryFolders &list = g_libraryFolders;
     list.count = 0;
+    list.groupDiscs = GroupMultiDiscOn();
     AddLibraryFolderPath(list, gamesPath, g_libraryDepths[0], LIBRARY_FOLDER_INSTALL);
     char og[MAX_TEXT_LENGTH];
     if (OgInstallFolder(gamesPath, og, sizeof(og)))
@@ -7650,7 +7820,7 @@ static void SaveLibrary(Library &lib, const char *gamesPath)
     (void)gamesPath;
     char folders[4096];
     LibraryFoldersKey(lib.folders, folders, sizeof(folders));
-    SaveLibraryCache(folders, lib.games, lib.count, lib.folderFound, lib.folders.count);
+    SaveLibraryCache(folders, lib.rawGames, lib.rawCount, lib.folderFound, lib.folders.count);
     lib.cacheDirty = false;
 }
 
@@ -7673,6 +7843,7 @@ static void ScanLibrary(Library &lib, const char *gamesPath)
     BuildLibraryFolders(gamesPath);
     ReadLibrary(lib, g_libraryFolders);
     g_libraryGeneration++;
+    g_libraryReads++;
     lib.cacheDirty = true;
 
     // Box art, in the library's order so the first screenful comes first.
@@ -7796,7 +7967,7 @@ static void ApplyBannerSettings()
 
 struct SettingsOutcome
 {
-    bool libraryChanged; // the games folder changed and the library was rescanned
+    bool libraryChanged; // the list on screen is another one: rescanned for a new games folder, or its discs grouped
     bool rescanLibrary;  // the library's folders changed: read them again, behind the page, and say how it went
     bool rescanShelves;  // the Apps, Homebrew or Emulators folders changed: read them again, behind the page
     bool keysChanged;    // the saved keys were replaced or removed
@@ -7824,6 +7995,7 @@ enum SettingsRow
     SETTINGS_ROW_KIND_INSTALL, // where the Homebrew store installs a kind (arg is the FolderKind)
     SETTINGS_ROW_OG_INSTALL,   // where Original Xbox games install
     SETTINGS_ROW_AUTOSCAN,     // whether the library is read again at start, on or off
+    SETTINGS_ROW_GROUP_MULTIDISC, // one tile a multi-disc game, or every disc
     SETTINGS_ROW_GUIDE_HOME,   // Omni360 Home in the Xbox Guide, on or off
     SETTINGS_ROW_GUIDE_TEMPS,  // temperatures, Title ID and TU version on the Guide's Home tab, on or off
     SETTINGS_ROW_PLAY_TIME,    // the Guide plugin counting time played, on or off
@@ -7834,7 +8006,6 @@ enum SettingsRow
     SETTINGS_ROW_MUSIC_VOLUME, // how loud: left and right
     SETTINGS_ROW_STARTUP_ANIMATION, // the logo, the terminal, a video or nothing while starting: left and right step (issue #55); A on Video picks the video
     SETTINGS_ROW_STARTUP_PLAYS,     // the animation every time, or only at power-on: left and right
-    SETTINGS_ROW_GAME_PAGE_SIDEBAR, // Games' sidebar beside a game's page, on or off (issue #76)
     SETTINGS_ROW_FILE_TITLE_NAMES, // game names beside Title ID folders in Files, on or off
     SETTINGS_ROW_HOME_B,        // what B opens on Home: left and right (issue #59)
     SETTINGS_ROW_CASE_BANNER,  // the banner across 3D cases, on or off
@@ -8539,6 +8710,11 @@ static void ChangeOgInstallFolder(Library &lib, const char *gamesPath, SettingsO
         return;
     }
     dprintf("Original Xbox games install to %s now\n", withGames ? gamesPath : newPath);
+    {
+        char og[MAX_TEXT_LENGTH];
+        OgInstallFolder(gamesPath, og, sizeof(og));
+        SetLocalTransferPaths(gamesPath, og, g_contentBase);
+    }
     RescanFolders(lib, gamesPath, outcome); // the folder's looked in from now on
 }
 
@@ -8591,6 +8767,11 @@ static void ChangeAddOnsDrive(Library &lib, const char *gamesPath, SettingsOutco
     g_contentBase[sizeof(g_contentBase) - 1] = '\0';
     SetDownloadQueueContentPath(g_contentBase);
     SetGameInstallerContentPath(g_contentBase);
+    {
+        char og[MAX_TEXT_LENGTH];
+        OgInstallFolder(gamesPath, og, sizeof(og));
+        SetLocalTransferPaths(gamesPath, og, g_contentBase);
+    }
     dprintf("Arcade, DLC and updates install to %s now\n", g_contentBase);
     RescanFolders(lib, gamesPath, outcome);
 }
@@ -8657,6 +8838,11 @@ static bool SetGamesFolder(Library &lib, char *gamesPath, size_t gamesPathSize, 
     memcpy(gamesPath, newPath, strlen(newPath) + 1);
     SetDiscWorkerGamesPath(gamesPath);
     SetGameInstallerGamesPath(gamesPath);
+    {
+        char og[MAX_TEXT_LENGTH];
+        OgInstallFolder(gamesPath, og, sizeof(og));
+        SetLocalTransferPaths(gamesPath, og, g_contentBase);
+    }
 
     // Downloads move with it. DLC, title updates and arcade and indie games
     // have to live in Content\0000000000000000 for the dashboard and Aurora
@@ -8703,10 +8889,11 @@ static void DrawUpdateProgress(unsigned long long done, unsigned long long total
     RenderStatusFrame(Tr(STR_UPDATING), message, detail);
 }
 
-// Restarting ends whatever's running, so updating waits for the Queue.
-static bool AnythingQueued()
+// Restarting ends whatever's running, so updating waits for the Queue. Not for
+// what's paused there: that's saved, and is there to resume afterwards.
+static bool QueueBusy()
 {
-    return PendingDownloadCount() > 0 || PendingGameJobCount() > 0 || PendingDiscJobCount() > 0;
+    return RunningJobCount() > 0;
 }
 
 static void InstallUpdateAndRestart(const UpdateInfo &info, bool automatic);
@@ -8728,7 +8915,7 @@ static void ShowUpdate()
     heading[sizeof(heading) - 1] = '\0';
 
     const bool installable = UpdateInstallable(info);
-    const bool busy = AnythingQueued();
+    const bool busy = QueueBusy();
     char getItFrom[160];
     TrFormat(getItFrom, sizeof(getItFrom), STR_UPDATE_GET_IT_FROM, UPDATE_RELEASES_PAGE);
     const char *foot = !installable ? getItFrom
@@ -9087,12 +9274,16 @@ enum LibraryViewPicked
 {
     LIBRARY_PICKED_NOTHING,
     LIBRARY_PICKED_VIEW,
-    LIBRARY_PICKED_SORT
+    LIBRARY_PICKED_SORT,
+    LIBRARY_PICKED_SIDEBAR
 };
 
 // A on the View button: the tile sizes and the list, as a menu with the one
-// in use focused, saved and shown at once - and on Games, a Sort row last,
-// which opens the Sort menu.
+// in use focused, saved and shown at once - on Games, a Sort row, which opens
+// the Sort menu - and last the sidebar's two, each turned on or off: More
+// games in the sidebar, and Sidebar on game pages (once in Settings).
+static void ToggleGamePageSidebar(); // with Settings' toggles, further down
+
 static int PickLibraryView(bool withSort)
 {
     static const StringId labelIds[UI_LIBRARY_VIEW_COUNT] = { STR_LIB_VIEW_SMALL, STR_LIB_VIEW_MEDIUM,
@@ -9100,7 +9291,7 @@ static int PickLibraryView(bool withSort)
     static const StringId noteIds[UI_LIBRARY_VIEW_COUNT] = { STR_LIB_VIEW_SMALL_NOTE, STR_LIB_VIEW_MEDIUM_NOTE,
                                                              STR_LIB_VIEW_LARGE_NOTE, STR_LIB_VIEW_LIST_NOTE };
     const int now = LibraryViewSetting();
-    const char *labels[UI_LIBRARY_VIEW_COUNT + 1], *notes[UI_LIBRARY_VIEW_COUNT + 1];
+    const char *labels[UI_LIBRARY_VIEW_COUNT + 3], *notes[UI_LIBRARY_VIEW_COUNT + 3];
     for (int i = 0; i < UI_LIBRARY_VIEW_COUNT; ++i)
     {
         labels[i] = Tr(labelIds[i]);
@@ -9115,12 +9306,32 @@ static int PickLibraryView(bool withSort)
     sortLabel[sizeof(sortLabel) - 1] = '\0';
     labels[UI_LIBRARY_VIEW_COUNT] = sortLabel;
     notes[UI_LIBRARY_VIEW_COUNT] = LibrarySortDirection(g_librarySort, g_librarySortReversed);
-    const int rows = UI_LIBRARY_VIEW_COUNT + (withSort ? 1 : 0);
+    const int sidebarRow = UI_LIBRARY_VIEW_COUNT + (withSort ? 1 : 0);
+    labels[sidebarRow] = Tr(STR_LIB_SIDEBAR_KINDS);
+    notes[sidebarRow] = Tr(g_sidebarKinds ? STR_CHECK_ON : STR_CHECK_OFF);
+    const int gamePageRow = sidebarRow + 1;
+    labels[gamePageRow] = Tr(STR_GAME_PAGE_SIDEBAR);
+    notes[gamePageRow] = Tr(GamePageSidebarOn() ? STR_CHECK_ON : STR_CHECK_OFF);
+    const int rows = gamePageRow + 1;
 
     const int picked = ShowAlertListUI(Tr(STR_LIB_VIEW), NULL, labels, notes, rows, now);
     ResyncUiInput();
     if (withSort && picked == UI_LIBRARY_VIEW_COUNT)
         return PickLibrarySort() ? LIBRARY_PICKED_SORT : LIBRARY_PICKED_NOTHING;
+    if (picked == sidebarRow)
+    {
+        g_sidebarKinds = !g_sidebarKinds;
+        if (!SetSettingsValue(SIDEBAR_KINDS_KEY, g_sidebarKinds ? "yes" : ""))
+            ShowMessageUI(Tr(STR_NOT_SAVED), Tr(STR_SETTINGS_TXT_COULD_NOT_BE), NULL);
+        dprintf("More games in the sidebar: %s\n", g_sidebarKinds ? "on" : "off");
+        return LIBRARY_PICKED_SIDEBAR;
+    }
+    if (picked == gamePageRow)
+    {
+        ToggleGamePageSidebar();
+        dprintf("Sidebar on game pages: %s\n", GamePageSidebarOn() ? "on" : "off");
+        return LIBRARY_PICKED_SIDEBAR;
+    }
     if (picked < 0 || picked >= UI_LIBRARY_VIEW_COUNT || picked == now)
         return LIBRARY_PICKED_NOTHING;
     if (!SetSettingsValue(LIBRARY_VIEW_KEY, picked == UI_LIBRARY_VIEW_MEDIUM ? "" : kLibraryViewNames[picked]))
@@ -13212,15 +13423,7 @@ static bool SignedInGamertag(char *out, size_t outSize);
 // Whether a settings line is part of the look: what a theme sets.
 static bool IsLookSetting(const char *line)
 {
-    if (strncmp(line, "home-view: ", 11) == 0)
-        return false; // what Home's row shows is yours, not the theme's
-    static const char *const kPrefixes[] = { "theme: ", "accent: ", "carousel-", "home-", "colors", "tile-style: ",
-                                             "case-banner: ", "font: ", FONT_HEADINGS_KEY, THEME_NAME_KEY,
-                                             THEME_FOLDER_KEY };
-    for (int i = 0; i < (int)(sizeof(kPrefixes) / sizeof(kPrefixes[0])); ++i)
-        if (strncmp(line, kPrefixes[i], strlen(kPrefixes[i])) == 0)
-            return true;
-    return false;
+    return ProfileLook::IsThemeLine(line);
 }
 
 // The theme's own name and folder: settings.txt's, never in a theme.txt.
@@ -13754,6 +13957,10 @@ static void ReloadLook()
     UiSetCarouselStyle(CarouselStyleSetting());
     ApplyCarouselLook();
     ApplyHomeLayout();
+    UiSetCaseBanner(CaseBannerSetting());
+    PublishThemeFolder();
+    g_carouselPageAsked = CAROUSEL_PAGE_RELOAD;
+    g_carouselRefocus = true;
     RequestHomeWallpaper();
 }
 
@@ -13783,9 +13990,9 @@ static bool UseTheme(const ThemeEntry &theme)
     SettingsIn in;
     if (OpenSettings(in))
     {
-        char line[512];
-        while (SettingsGets(line, sizeof(line), &in))
-            if (line[0] == '#' || !IsLookSetting(line))
+        std::string line;
+        while (SettingsGetsWholeLine(line, &in))
+            if (!IsLookSetting(line.c_str()))
                 contents += line;
         if (!contents.empty() && contents[contents.size() - 1] != '\n')
             contents += "\n";
@@ -13806,9 +14013,9 @@ static bool UseTheme(const ThemeEntry &theme)
     contents += std::string(THEME_NAME_KEY) + theme.name + "\n";
     if (theme.builtIn < 0)
         contents += std::string(THEME_FOLDER_KEY) + theme.folder + "\n";
+    if (!CommitSettings(contents))
+        return false;
     SetThemeWallpaperFolder(folder);
-
-    bool ok = CommitSettings(contents);
 
     // Its wallpaper as Home's - from its Wallpapers, or (format 1) its top -
     // and its buttons, icons, sounds, font and picture where they are.
@@ -13841,7 +14048,7 @@ static bool UseTheme(const ThemeEntry &theme)
     }
     ReloadLook();
     dprintf("[themes] using \"%s\"\n", theme.name);
-    return ok;
+    return true;
 }
 
 // The theme in use, by name: the one last used or saved, or the built-in
@@ -13860,6 +14067,81 @@ static void ThemeInUse(char *out, size_t size)
 static char g_previewPath[200] = "";
 static char g_previewTheme[64] = "";
 static int g_previewFrames = 0;
+// Like Home's profile card: the first signed-in controller slot owns the
+// single dashboard. Prefer the offline XUID, which doesn't change on Live.
+static unsigned long long PrimaryLookXuid()
+{
+    for (DWORD user = 0; user < XUSER_MAX_COUNT; ++user)
+    {
+        if (XUserGetSigninState(user) == eXUserSigninState_NotSignedIn)
+            continue;
+        char name[XUSER_NAME_SIZE];
+        if (XUserGetName(user, name, sizeof(name)) != ERROR_SUCCESS || name[0] == '\0')
+            continue;
+        XUID xuid = INVALID_XUID;
+#ifdef XUSER_GET_SIGNIN_INFO_OFFLINE_XUID
+        XUSER_SIGNIN_INFO info;
+        if (XUserGetSigninInfo(user, XUSER_GET_SIGNIN_INFO_OFFLINE_XUID, &info) == ERROR_SUCCESS &&
+            info.xuid != INVALID_XUID && info.xuid != 0)
+            return info.xuid;
+#endif
+        if (XUserGetXUID(user, &xuid) == ERROR_SUCCESS && xuid != INVALID_XUID && xuid != 0)
+            return xuid;
+    }
+    return 0;
+}
+
+// Only the UI thread changes owners, outside a settings batch. New owners
+// take a one-time snapshot of the signed-out look; no profile's saved look
+// is ever written back into another profile or the console defaults.
+static bool SwitchProfileLook(bool reload)
+{
+    const unsigned long long xuid = PrimaryLookXuid();
+    if (xuid == g_lookXuid)
+        return false;
+
+    EnterCriticalSection(&g_settingsCache.lock);
+    if (g_settingsBatch != 0)
+    {
+        LeaveCriticalSection(&g_settingsCache.lock);
+        return false;
+    }
+    SettingsIn current;
+    OpenSettings(current);
+    char prefix[40] = "";
+    if (xuid != 0)
+        _snprintf(prefix, sizeof(prefix), "profile-look-%016llX: ", xuid);
+    g_lookOwner = prefix;
+    g_lookXuid = xuid;
+    const bool newOwner = !g_lookOwner.empty() && !ProfileLook::Has(g_settingsCache.text, g_lookOwner);
+    g_settingsCache.view = ProfileLook::View(g_settingsCache.text, g_lookOwner, IsLookSetting);
+    if (newOwner)
+    {
+        const std::string initial = g_settingsCache.view;
+        if (!CommitSettings(initial))
+            dprintf("[themes] couldn't save the new profile's initial look\n");
+    }
+    LeaveCriticalSection(&g_settingsCache.lock);
+
+    SetWallpaperProfile(xuid);
+    if (reload)
+    {
+        // Do not carry a previous user's unsaved editor or pending screenshot
+        // into the new profile. Already committed edits belong to the old one.
+        g_editOpen = false;
+        g_editPanel = EDIT_PANEL_NONE;
+        g_tunerOpen = false;
+        g_previewPath[0] = '\0';
+        UiForgetHomeWallpaper();
+        UiForgetWallpaperPreviews(0);
+        ReloadLook();
+        PublishEdit();
+        PublishTuner();
+    }
+    dprintf("[themes] profile look changed\n");
+    return true;
+}
+
 #define PREVIEW_SETTLE_FRAMES 45 // the carousel's glide and the panels' fades, done
 
 static void TakePendingPreview()
@@ -14304,6 +14586,10 @@ static bool InstallStoreTheme(const StoreTheme &t, const ThemeEntry *existing, c
         ok = MoveFileA(temp, path) != FALSE;
     if (!ok)
     {
+        const unsigned long moveError = GetLastError();
+        char safePath[400]; // a % in a theme's name would be read as a format (LogEscapePercent)
+        LogEscapePercent(path, safePath, sizeof(safePath));
+        dprintf("[theme store] %s: couldn't move it to %s (error %lu)\n", t.id, safePath, moveError);
         DeleteFolderTree(temp, 0);
         ShowMessageUI(Tr(STR_THEME_DOWNLOAD_FAILED), Tr(STR_THEME_UNPACK_FAILED_HELP), NULL);
         return false;
@@ -17098,6 +17384,23 @@ static void ToggleAutoScan()
         ShowMessageUI(Tr(STR_NOT_SAVED), Tr(STR_SETTINGS_TXT_COULD_NOT_BE), NULL);
 }
 
+// From the list in memory: nothing is read, and a read of the drives still
+// going stays good.
+static void ToggleGroupMultiDisc(Library &lib, SettingsOutcome &outcome)
+{
+    const bool on = !GroupMultiDiscOn();
+    if (!SetSettingsValue(GROUP_MULTIDISC_KEY, on ? "yes" : "off"))
+    {
+        ShowMessageUI(Tr(STR_NOT_SAVED), Tr(STR_SETTINGS_TXT_COULD_NOT_BE), NULL);
+        return;
+    }
+    ReleaseGameListIcons(); // kept by position, and the positions change
+    RebuildLibraryView(lib, on);
+    g_libraryGeneration++;
+    RequestLibraryCovers(lib);
+    outcome.libraryChanged = true;
+}
+
 static void TogglePlayTime()
 {
     const bool on = !PlayTimeOn();
@@ -17721,13 +18024,17 @@ static void UseGamerPicture(unsigned long long xuid)
         g_profilePictureChanged = true;
 }
 
-// Who's playing today? (Sign in at start: Ask who's playing): the profiles as
-// a row of circles with their pictures, then Add new and Skip sign in, as an
-// Xbox Series asks. A profile is signed in with nothing more to press. Add
-// new opens the console's own sign-in screen, which can make one; whoever
-// signs in there is the answer, and if nobody does, the row is back, read
-// again. B or Skip sign in carries on signed out. True when someone is
-// signed in at the end.
+// Who's playing today? (Sign in at start: Ask who's playing) and, from Home's
+// profile menu, the profile picker: the profiles as a row of circles with
+// their pictures, then Add new (and Skip sign in at start). At start
+// (switching false) a profile is signed in with nothing more to press, B or
+// Skip sign in carries on signed out, and the return value is unused.
+// From Home (switching true) there is no Skip circle and B goes back; a
+// profile picked is only returned (its offline XUID), for the caller to
+// switch to. Add new opens the console's own sign-in screen, which can make
+// a profile; when that screen closes with someone signed in, the row is done
+// and the return is 0 (the console's screen already did the signing in). If
+// nobody signed in there, the row is back, read again.
 static bool g_whoHasOwnPicture[WHO_PICTURES_MAX]; // by place in the row
 
 static void LoadWhoProfiles(ProfileEntry *profiles, int &count, const char **gamertags)
@@ -17766,18 +18073,20 @@ static void LoadWhoProfiles(ProfileEntry *profiles, int &count, const char **gam
     }
 }
 
-static bool AskWhosPlaying()
+static unsigned long long AskWhosPlaying(bool switching)
 {
     static ProfileEntry profiles[WHO_PICTURES_MAX];
     const char *gamertags[WHO_PICTURES_MAX];
     int count = 0;
     LoadWhoProfiles(profiles, count, gamertags);
-    dprintf("[sign-in] who's playing: %d profiles\n", count);
+    dprintf("[sign-in] who's playing: %d profiles (switching %d)\n", count, switching ? 1 : 0);
+    const char *title = Tr(!switching ? STR_WHOS_PLAYING : AnyoneSignedIn() ? STR_SWITCH_PROFILE : STR_SIGN_IN);
 
     // The console's screens open and close as XN_SYS_UI says.
     HANDLE listener = XNotifyCreateListener(XNOTIFY_SYSTEM);
     bool systemUi = false, waitingOnConsole = false;
     int focus = 0;
+    unsigned long long chosen = INVALID_XUID;
     RequestHomeWallpaper(); // behind the circles, if there's one saved
     ResyncUiInput();
     for (;;)
@@ -17809,20 +18118,29 @@ static bool AskWhosPlaying()
                 if (AnyoneSignedIn())
                     break;
                 LoadWhoProfiles(profiles, count, gamertags);
-                if (focus > count + 1)
-                    focus = count + 1;
+                const int last = count + (switching ? 0 : 1);
+                if (focus > last)
+                    focus = last;
                 ResyncUiInput();
             }
         }
         else
         {
             const UiInput input = PollUiInput();
-            const int items = count + 2;
+            const int items = count + (switching ? 1 : 2);
             int picked = -1;
             if (input.pressed & XINPUT_GAMEPAD_A)
                 picked = focus;
             else if (input.pressed & XINPUT_GAMEPAD_B)
+            {
+                if (switching)
+                {
+                    PlayUiSound(UI_SOUND_BACK);
+                    dprintf("[sign-in] profile picker: back\n");
+                    break;
+                }
                 picked = count + 1;
+            }
             else if ((input.pressed & XINPUT_GAMEPAD_Y) && focus < count)
             {
                 // The gallery is a screen of its own; the row comes back
@@ -17853,6 +18171,11 @@ static bool AskWhosPlaying()
             {
                 PlayUiSound(UI_SOUND_SELECT);
                 dprintf("[sign-in] who's playing: %s\n", profiles[picked].gamertag);
+                if (switching)
+                {
+                    chosen = profiles[picked].xuid;
+                    break;
+                }
                 if (SignInProfile(profiles[picked].xuid))
                     break;
                 // Refused (the log says why): the console's own screen instead.
@@ -17886,12 +18209,14 @@ static bool AskWhosPlaying()
             if (g_whoHasOwnPicture[focus])
                 hintCount = AddHint(hints, hintCount, UI_BUTTON_X, TrW(STR_PICTURE_GAMER), NULL);
         }
-        hintCount = AddHint(hints, hintCount, UI_BUTTON_B, TrW(STR_WHO_SKIP), NULL);
+        hintCount = AddHint(hints, hintCount, UI_BUTTON_B, TrW(switching ? STR_BUTTON_BACK : STR_WHO_SKIP), NULL);
         WhosPlayingView view;
         view.gamertags = gamertags;
         view.count = count;
         view.focus = focus;
         view.waiting = waitingOnConsole;
+        view.switching = switching;
+        view.title = title;
         RenderWhosPlayingFrame(view, hints, hintCount);
         PaceFrame();
     }
@@ -17899,7 +18224,7 @@ static bool AskWhosPlaying()
         CloseHandle(listener);
     UiSetWhoPicture(-1, NULL, 0, 0);
     ResyncUiInput();
-    return AnyoneSignedIn();
+    return chosen;
 }
 
 static void PickSignInProfile()
@@ -18419,7 +18744,7 @@ static void ScanningRowStatus(const ScanProgressSnapshot &progress, const char *
 //
 // Box art in game:\Covers, and the Store's pictures and catalog entries in
 // game:\Store - everything there but Installed.txt, which says which version
-// of each game Omni360 installed, and featured.json. All of it downloads
+// of each game Omni360 installed, and featured.json and ports.json. All of it downloads
 // again as it's needed. Wallpapers stay: the one picked for Home is there.
 
 static const char *const kCacheDirs[] = { "game:\\Covers", "game:\\Store" };
@@ -18427,7 +18752,8 @@ static const char *const kCacheDirs[] = { "game:\\Covers", "game:\\Store" };
 // Whether a file in a cache folder is cache, not a record kept there.
 static bool IsCacheFile(const char *name)
 {
-    return _stricmp(name, "Installed.txt") != 0 && _stricmp(name, "featured.json") != 0;
+    return _stricmp(name, "Installed.txt") != 0 && _stricmp(name, "featured.json") != 0 &&
+           _stricmp(name, "ports.json") != 0;
 }
 
 // Every cache file's size, or - with remove - each removed, adding up what it
@@ -18619,6 +18945,12 @@ static void BuildSettingsPage(SettingsPage &page, const Library &lib, const char
         AddSettingsControl(page, SETTINGS_CONTROL_CHECK, Tr(STR_AUTOSCAN), SETTINGS_ROW_AUTOSCAN,
                            Tr(STR_AUTOSCAN_HELP));
         page.rows[page.count - 1].controls[2].on = AutoScanOn();
+        // Its own row: a row holds at most SETTINGS_MAX_CONTROLS (3), and the
+        // heading row above already has three.
+        AddSettingsRow(page, SETTINGS_VIEW_LINE, Tr(STR_GROUP_MULTIDISC));
+        AddSettingsControl(page, SETTINGS_CONTROL_CHECK, NULL, SETTINGS_ROW_GROUP_MULTIDISC,
+                           Tr(STR_GROUP_MULTIDISC_HELP));
+        page.rows[page.count - 1].controls[0].on = GroupMultiDiscOn();
         // Aurora's library, brought over - only where there's an Aurora.
         if (AuroraThere())
         {
@@ -18909,11 +19241,6 @@ static void BuildSettingsPage(SettingsPage &page, const Library &lib, const char
             c.valueIndex = bOpens;
             c.valueCount = HOME_B_COUNT;
         }
-
-        AddSettingsRow(page, SETTINGS_VIEW_LINE, Tr(STR_GAME_PAGE_SIDEBAR));
-        AddSettingsControl(page, SETTINGS_CONTROL_CHECK, NULL, SETTINGS_ROW_GAME_PAGE_SIDEBAR,
-                           Tr(STR_GAME_PAGE_SIDEBAR_HELP));
-        page.rows[page.count - 1].controls[0].on = GamePageSidebarOn();
 
         AddSettingsRow(page, SETTINGS_VIEW_LINE, Tr(STR_FILE_TITLE_NAMES));
         AddSettingsControl(page, SETTINGS_CONTROL_CHECK, NULL, SETTINGS_ROW_FILE_TITLE_NAMES,
@@ -19742,6 +20069,7 @@ static SettingsOutcome RunSettingsRow(SettingsRow row, int arg, Library &lib, ch
         RescanFolders(lib, gamesPath, outcome);
         break;
     case SETTINGS_ROW_AUTOSCAN:     ToggleAutoScan(); break;
+    case SETTINGS_ROW_GROUP_MULTIDISC: ToggleGroupMultiDisc(lib, outcome); break;
     case SETTINGS_ROW_GAMES_ASK:    ToggleGamesAsk(); break;
     case SETTINGS_ROW_ADDONS_FOLLOW: ToggleAddOnsFollowGame(); break;
     case SETTINGS_ROW_GUIDE_HOME:   ToggleGuideHome(); break;
@@ -19773,7 +20101,6 @@ static SettingsOutcome RunSettingsRow(SettingsRow row, int arg, Library &lib, ch
     case SETTINGS_ROW_MUSIC:        ToggleMusic(); break;
     case SETTINGS_ROW_MUSIC_TRACK:  PickMusic(); break;
     case SETTINGS_ROW_STARTUP_ANIMATION: PickStartupStyle(); break;
-    case SETTINGS_ROW_GAME_PAGE_SIDEBAR: ToggleGamePageSidebar(); break;
     case SETTINGS_ROW_FILE_TITLE_NAMES: ToggleFileTitleNames(); break;
     case SETTINGS_ROW_HOME_B:       StepHomeBOpens(1); break;
     case SETTINGS_ROW_CASE_BANNER:  ToggleCaseBanner(); break;
@@ -20005,6 +20332,7 @@ struct QueueRecent
     int id;
     unsigned long titleId;
     unsigned long coverKey; // an indie game's own cover, by its name; 0 otherwise
+    unsigned long libKey;   // its game's title ID in the library: an indie game's IndieGameKey
     char name[128];
 };
 
@@ -20075,6 +20403,7 @@ struct Shell
     int queueRecentFocus;
     int queueRecentScroll;
     bool queueOnRecents; // the row has the focus, not the cards below it
+    bool queueRecentsHidden; // the row gave way to the cards last frame: no focus up there
 
     // Storage: which column (0 the actions, 1 the drives) and row, and where
     // B goes back to. sidebarOnStorage: the sidebar has focus on its storage
@@ -20238,7 +20567,7 @@ static bool g_sectionCounted[SECTION_COUNT] = { false, false, false };
 static StoreGame g_storeGame;
 static StoreVersionView g_storeVersions[STORE_MAX_VERSIONS];
 static char g_storeVersionSize[STORE_MAX_VERSIONS][24];
-static char g_storeVersionDetail[STORE_MAX_VERSIONS][160]; // a detail with the slow-install note added
+static char g_storeVersionDetail[STORE_MAX_VERSIONS][160]; // a detail with a note added: a compilation's
 static char g_storeVersionFriendly[STORE_MAX_VERSIONS][160]; // the generator's detail with languages as words
 
 // Its More like this row, and the row's tiles.
@@ -20298,6 +20627,8 @@ static void FocusSidebar(Shell &shell)
 // are reached from Home's nav row instead (the Queue is there too).
 static bool PageHidden(ShellPage page)
 {
+    if (IsKindSidebarPage(page))
+        return !g_sidebarKinds || g_kindTypes < 2 || g_kindCount[KindPageFilter(page)] == 0;
     ShelfKind shelf;
     if (ShelfForPage(page, &shelf))
         return g_shelves[shelf].pathCount == 0;
@@ -20312,6 +20643,15 @@ static ShellPage SidebarPage(const Shell &shell)
 {
     if (shell.page == SHELL_PAGE_LIBRARY && shell.libraryFavourites)
         return SHELL_PAGE_FAVOURITES;
+    // Games on one kind, with the kinds listed: that kind's entry, however
+    // the filter was picked - from the sidebar or along the top.
+    if (shell.page == SHELL_PAGE_LIBRARY && shell.libraryFilter >= LIBRARY_FILTER_360 &&
+        shell.libraryFilter <= LIBRARY_FILTER_INDIE)
+    {
+        const ShellPage kind = (ShellPage)(SHELL_PAGE_GAMES_360 + (shell.libraryFilter - LIBRARY_FILTER_360));
+        if (!PageHidden(kind))
+            return kind;
+    }
     return shell.page;
 }
 
@@ -20319,10 +20659,18 @@ static ShellPage SidebarPage(const Shell &shell)
 // and Favourites starts the grid at the top, as their tiles differ.
 static void ShowSidebarPage(Shell &shell, ShellPage page)
 {
-    if (page == SHELL_PAGE_FAVOURITES || page == SHELL_PAGE_LIBRARY)
+    if (page == SHELL_PAGE_FAVOURITES || page == SHELL_PAGE_LIBRARY || IsKindSidebarPage(page))
     {
         const bool favourites = (page == SHELL_PAGE_FAVOURITES);
-        if (shell.page != SHELL_PAGE_LIBRARY || shell.libraryFavourites != favourites)
+        const ShellPage was = SidebarPage(shell);
+        // A kind's entry is Games on its filter; Games from one is every game.
+        if (IsKindSidebarPage(page))
+            shell.libraryFilter = KindPageFilter(page);
+        else if (page == SHELL_PAGE_LIBRARY && (IsKindSidebarPage(was) || was == SHELL_PAGE_FAVOURITES) &&
+                 shell.libraryFilter >= LIBRARY_FILTER_360 && shell.libraryFilter <= LIBRARY_FILTER_INDIE &&
+                 g_sidebarKinds)
+            shell.libraryFilter = LIBRARY_FILTER_ALL; // up from Collections too: Games, not the kind left on
+        if (shell.page != SHELL_PAGE_LIBRARY || shell.libraryFavourites != favourites || was != page)
         {
             shell.librarySelected = 0;
             shell.libraryScroll = 0;
@@ -21434,15 +21782,19 @@ static const char *FilterSummary(int section, bool full)
 
 // Of a game's versions, the one that best fits the filters: in a region
 // ticked, and in the language chosen. The first, if none fits better - the
-// versions are USA and World first already.
+// versions are USA and World first already. Never one of the smaller
+// downloads of a game that has a disc version: those are for picking.
 static int BestVersionForFilter(const StoreGame &game)
 {
     const StoreFilter &f = Filter();
     const unsigned short regions = FilterRegionMask(f);
     int best = 0, bestScore = 0;
+    const bool folders = StoreReleaseIsFolder(StoreReleaseOf(&game, 0));
     for (int v = 0; (regions != 0 || f.language != 0) && v < game.versionCount; ++v)
     {
         const StoreRelease *release = StoreReleaseOf(&game, v);
+        if (!folders && StoreReleaseIsFolder(release))
+            continue;
         int score = 0;
         if (regions != 0 && (StoreReleaseRegions(release) & regions))
             score++;
@@ -22316,24 +22668,6 @@ static bool GamePageOpen(const Shell &shell)
            (shell.page == SHELL_PAGE_LIBRARY && shell.libraryInGame);
 }
 
-// Whether any disc of a version is a compressed RAR (STORE_FLAG_UNPACKS),
-// unpacked on the console as it downloads. That's slow - Deadpool took 64
-// minutes to download and unpack, then 7 to install - so the page says so,
-// and Install asks first. Without a time: past one, people take a slow
-// install for a stuck one.
-static bool ReleaseUnpacks(const StoreRelease *release)
-{
-    if (release == NULL)
-        return false;
-    for (int d = 0; d < release->discCount; ++d)
-    {
-        const StoreDisc *disc = StoreReleaseDisc(release, d);
-        if (disc != NULL && (disc->flags & STORE_FLAG_UNPACKS))
-            return true;
-    }
-    return false;
-}
-
 // Opens a game's page over the current page - the Store's, or the library's.
 // Redump's language codes ("En, Ja, Fr") as words. On a Versions row up to
 // five are named; past that, the first four and how many more - six
@@ -22439,7 +22773,7 @@ static void OpenStoreGame(Shell &shell, const StoreGame &game)
     for (int v = 0; v < g_storeGame.versionCount; ++v)
     {
         // The labels are the generator's; only the size is formatted here -
-        // and, for one unpacked on the console, a word that it's slow.
+        // and, for a compilation, a word on how it installs.
         const StoreRelease *release = StoreReleaseOf(&g_storeGame, v);
         g_storeVersionSize[v][0] = '\0';
         if (release != NULL)
@@ -22450,16 +22784,8 @@ static void OpenStoreGame(Shell &shell, const StoreGame &game)
         g_storeVersions[v].detail = g_storeVersionFriendly[v];
         g_storeVersions[v].size = g_storeVersionSize[v];
 
-        if (ReleaseUnpacks(release))
-        {
-            const char *detail = g_storeVersions[v].detail;
-            _snprintf(g_storeVersionDetail[v], sizeof(g_storeVersionDetail[v]), "%s%sSlow install: a compressed .rar",
-                      detail, detail[0] != '\0' ? "  \xC2\xB7  " : "");
-            g_storeVersionDetail[v][sizeof(g_storeVersionDetail[v]) - 1] = '\0';
-            g_storeVersions[v].detail = g_storeVersionDetail[v];
-        }
-        else if (release != NULL && release->discCount > 0 && StoreReleaseDisc(release, 0) != NULL &&
-                 IsCompilationDisc(StoreReleaseDisc(release, 0)->titleId))
+        if (release != NULL && release->discCount > 0 && StoreReleaseDisc(release, 0) != NULL &&
+            IsCompilationDisc(StoreReleaseDisc(release, 0)->titleId))
         {
             const char *detail = g_storeVersions[v].detail;
             _snprintf(g_storeVersionDetail[v], sizeof(g_storeVersionDetail[v]), "%s%sInstalls each game separately",
@@ -22593,9 +22919,11 @@ static void ShowStoreVersionDetails(int v)
         return;
     std::string body;
     char line[400];
+    if (StoreReleaseIsFolder(release))
+        body = Tr(STR_STORE_FOLDER_DETAILS);
     FriendlyVersionDetail(release->detail, line, sizeof(line), true, "\n");
     if (line[0] != '\0')
-        body = line;
+        body += (body.empty() ? "" : "\n") + std::string(line);
     char size[32] = "";
     FormatBytes(release->size, size, sizeof(size));
     if (size[0] != '\0')
@@ -22604,9 +22932,12 @@ static void ShowStoreVersionDetails(int v)
         line[sizeof(line) - 1] = '\0';
         body += (body.empty() ? "" : "\n") + std::string(line);
     }
-    if (g_storeGame.titleId != 0)
+    // A region's own, where it has one: the game's is its first version's.
+    const StoreDisc *disc = StoreReleaseDisc(release, 0);
+    const unsigned long titleId = (disc != NULL && disc->titleId != 0) ? disc->titleId : g_storeGame.titleId;
+    if (titleId != 0)
     {
-        _snprintf(line, sizeof(line), "%s: %08lX", Tr(STR_ADDON_TITLE_ID), g_storeGame.titleId);
+        _snprintf(line, sizeof(line), "%s: %08lX", Tr(STR_ADDON_TITLE_ID), titleId);
         line[sizeof(line) - 1] = '\0';
         body += (body.empty() ? "" : "\n") + std::string(line);
     }
@@ -23353,83 +23684,194 @@ static bool ConfirmTrainerLaunch(const InstalledGame &game)
     }
 }
 
-// Which disc of a multi-disc game to start, as a modal: into disc, a copy of
-// game pointing at it. True straight away for a game of one disc; false if
-// B was pressed.
-static bool PickGameDisc(const InstalledGame &game, InstalledGame &disc)
+// A game's discs by position: 0 is the entry's own, the lowest it has.
+static InstalledDisc DiscAt(const InstalledGame &game, int index)
 {
+    if (index > 0)
+        return game.otherDiscs[index - 1];
+    InstalledDisc disc;
+    disc.number = game.discNumber;
+    disc.folder = game.folder;
+    disc.mediaId = game.mediaId;
+    disc.hint = game.discHint;
+    memcpy(disc.path, game.packagePath, sizeof(disc.path));
+    return disc;
+}
+
+// disc: a copy of game that is only the disc at index.
+static void PointGameAtDisc(InstalledGame &disc, const InstalledGame &game, int index)
+{
+    const InstalledDisc picked = DiscAt(game, index);
     disc = game;
     disc.otherDiscs = NULL; // a copy's, never freed
     disc.otherDiscCount = 0;
+    memcpy(disc.packagePath, picked.path, sizeof(disc.packagePath));
+    disc.folder = picked.folder;
+    disc.discNumber = picked.number;
+    disc.mediaId = picked.mediaId;
+    disc.discHint = picked.hint;
+}
+
+// Which of game's discs is the default saved for it, or -1 if none is there
+// to start: the one at its path, or, once that has been moved, the one with
+// its number (its media ID, for one without a number).
+static int DefaultDisc(const InstalledGame &game, const PreferredDisc &saved)
+{
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (int i = 0; i <= game.otherDiscCount; ++i)
+        {
+            const InstalledDisc disc = DiscAt(game, i);
+            const bool match = pass == 0               ? _stricmp(disc.path, saved.path) == 0
+                               : saved.discNumber != 0 ? disc.number == saved.discNumber
+                                                       : saved.mediaId != 0 && disc.mediaId == saved.mediaId;
+            if (match && GetFileAttributesA(disc.path) != (DWORD)-1)
+                return i;
+        }
+    }
+    return -1;
+}
+
+// The disc to start with when none is saved: one named as the Play disc,
+// else the lowest that isn't named as the Install disc.
+static int SuggestedDisc(const InstalledGame &game)
+{
+    int best = 0;
+    for (int i = 1; i <= game.otherDiscCount; ++i)
+    {
+        const InstalledDisc a = DiscAt(game, i), b = DiscAt(game, best);
+        if (MultiDiscPlayRank(a.number, a.hint) < MultiDiscPlayRank(b.number, b.hint))
+            best = i;
+    }
+    return best;
+}
+
+// Which disc of a multi-disc game to start: into disc, a copy of game
+// pointing at it. True straight away for a game of one disc, or one with a
+// default saved; else Choose a disc, a modal where A starts a disc and X
+// makes it the default, or stops it being that. False if B was pressed.
+// alwaysAsk: Y → Discs, where a saved default is only marked.
+static bool PickGameDisc(const InstalledGame &game, InstalledGame &disc, bool alwaysAsk)
+{
+    PointGameAtDisc(disc, game, 0);
     if (game.otherDiscCount == 0)
         return true;
+
+    char baseName[256];
+    StrippedDiscName(game.displayName, baseName, sizeof(baseName));
+    PreferredDisc saved;
+    int byDefault = PreferredDiscFor(game.titleId, baseName, &saved) ? DefaultDisc(game, saved) : -1;
+    if (!alwaysAsk && byDefault >= 0)
+    {
+        PointGameAtDisc(disc, game, byDefault);
+        return true;
+    }
 
     enum { MAX_PICKED_DISCS = 8 };
     int count = 1 + game.otherDiscCount;
     if (count > MAX_PICKED_DISCS)
         count = MAX_PICKED_DISCS;
-    int total = game.discCount;
-    for (int d = 0; d < count - 1; ++d)
-        if (game.otherDiscs[d].number > total)
-            total = game.otherDiscs[d].number;
+    int total = game.discCount > count ? game.discCount : count;
+    for (int d = 0; d < count; ++d)
+        if (DiscAt(game, d).number > total)
+            total = DiscAt(game, d).number;
+    bool drivesDiffer = false;
+    char drive[16], firstDrive[16];
+    DriveOfPath(game.packagePath, firstDrive, sizeof(firstDrive));
+    for (int d = 1; d < count; ++d)
+    {
+        DriveOfPath(DiscAt(game, d).path, drive, sizeof(drive));
+        drivesDiffer = drivesDiffer || _stricmp(drive, firstDrive) != 0;
+    }
 
     // A game asks for its next disc, and DashLaunch's autoswap is what starts
     // it from the drive: without it, disc 1 waits for a disc that never comes
     // (Watch_Dogs, 2026-12-05). Said here, with a row to turn it on.
     const DashLaunchSettingState swap = DashLaunchSetting("autoswap");
     const bool canTurnOn = swap == DASHLAUNCH_SETTING_OFF;
-    const char *message = Tr(swap == DASHLAUNCH_SETTING_ON            ? STR_DISCS_START_WITH_DISC_1
-                             : swap == DASHLAUNCH_SETTING_NO_DASHLAUNCH ? STR_DISCS_NO_DASHLAUNCH
-                                                                        : STR_DISCS_AUTOSWAP_OFF);
+    const int suggested = SuggestedDisc(game);
+    const bool startsAtOne = DiscAt(game, suggested).number <= 1;
+    const char *message = swap == DASHLAUNCH_SETTING_NO_DASHLAUNCH ? Tr(STR_DISCS_NO_DASHLAUNCH)
+                          : canTurnOn                              ? Tr(STR_DISCS_AUTOSWAP_OFF)
+                          : startsAtOne                            ? Tr(STR_DISCS_START_WITH_DISC_1)
+                                                                   : NULL; // it's named as the disc to play
 
-    char labels[MAX_PICKED_DISCS + 1][64];
-    const char *rows[MAX_PICKED_DISCS + 1];
-    const char *notes[MAX_PICKED_DISCS + 1] = { NULL };
-    for (int r = 0; r < count; ++r)
+    HoldDialogBackdrop(); // X opens the list again: the page stays put behind it
+    int focus = byDefault >= 0 ? byDefault : suggested;
+    bool chosen = false;
+    for (;;)
     {
-        const unsigned number = r == 0 ? game.discNumber : game.otherDiscs[r - 1].number;
-        TrFormat(labels[r], sizeof(labels[r]), STR_DISC_N_OF, TrNum((long)number), TrNum((long)total));
-        labels[r][sizeof(labels[r]) - 1] = '\0';
-        rows[r] = labels[r];
+        char labels[MAX_PICKED_DISCS][64], notesText[MAX_PICKED_DISCS][96];
+        const char *rows[MAX_PICKED_DISCS + 1];
+        const char *notes[MAX_PICKED_DISCS + 1];
+        const WCHAR *xLabels[MAX_PICKED_DISCS + 1];
+        for (int r = 0; r < count; ++r)
+        {
+            const InstalledDisc at = DiscAt(game, r);
+            TrFormat(labels[r], sizeof(labels[r]), STR_DISC_N_OF, TrNum((long)(at.number > 0 ? at.number : r + 1)),
+                     TrNum((long)total));
+            labels[r][sizeof(labels[r]) - 1] = '\0';
+            rows[r] = labels[r];
+
+            const char *what = "";
+            if (r == byDefault)
+                what = Tr(STR_DISC_DEFAULT_PLAY);
+            else if (at.hint == DISC_HINT_PLAY)
+                what = Tr(STR_DISC_PLAY_DISC);
+            else if (at.hint == DISC_HINT_INSTALL)
+                what = Tr(STR_DISC_INSTALL_DISC);
+            else if (byDefault < 0 && r == suggested && at.number == 1)
+                what = Tr(STR_DISC_START_HERE);
+            DriveOfPath(at.path, drive, sizeof(drive));
+            _snprintf(notesText[r], sizeof(notesText[r]), "%s%s%s", what,
+                      what[0] != '\0' && drivesDiffer ? SETTINGS_MIDDOT : "", drivesDiffer ? drive : "");
+            notesText[r][sizeof(notesText[r]) - 1] = '\0';
+            notes[r] = notesText[r][0] != '\0' ? notesText[r] : NULL;
+            xLabels[r] = TrW(r == byDefault ? STR_DISC_CLEAR_DEFAULT : STR_DISC_SET_DEFAULT);
+        }
+        int rowCount = count;
+        if (canTurnOn)
+        {
+            rows[rowCount] = Tr(STR_DISCS_TURN_ON_SWAP);
+            xLabels[rowCount] = NULL;
+            notes[rowCount++] = Tr(STR_DISCS_TURN_ON_SWAP_NOTE);
+        }
+
+        bool xPressed = false;
+        const int answer = ShowAlertListXActionUI(Tr(STR_CHOOSE_A_DISC), message, rows, notes, rowCount, focus, true,
+                                                  xLabels, &xPressed, ShownName(game));
+        if (answer >= 0 && answer < count && xPressed)
+        {
+            const bool clear = answer == byDefault;
+            const InstalledDisc at = DiscAt(game, answer);
+            if (SetPreferredDisc(game.titleId, baseName, clear ? NULL : at.path, at.mediaId, at.number))
+                byDefault = clear ? -1 : answer;
+            else
+                ShowMessageUI(Tr(STR_NOT_SAVED), Tr(STR_GAMEMARKS_TXT_COULD_NOT_BE), NULL);
+            focus = answer;
+            continue;
+        }
+        if (answer >= 0 && answer < count)
+        {
+            PointGameAtDisc(disc, game, answer);
+            chosen = true;
+        }
+        else if (canTurnOn && answer == count)
+        {
+            if (TurnOnDashLaunchSetting("autoswap"))
+                ShowMessageUI(Tr(STR_DISCS_SWAP_ON), Tr(STR_DISCS_SWAP_ON_DETAIL), NULL);
+            else
+                ShowMessageUI(Tr(STR_DISCS_SWAP_NOT_SAVED), Tr(STR_DISCS_AUTOSWAP_OFF), NULL);
+        }
+        break;
     }
-    if (game.discNumber == 1)
-        notes[0] = Tr(STR_DISC_START_HERE);
-    int rowCount = count;
-    if (canTurnOn)
-    {
-        rows[rowCount] = Tr(STR_DISCS_TURN_ON_SWAP);
-        notes[rowCount++] = Tr(STR_DISCS_TURN_ON_SWAP_NOTE);
-    }
-    const int answer = ShowAlertListExUI(Tr(STR_HEADING_DISCS), message, rows, notes, rowCount, 0, NULL, NULL, true,
-                                         ShownName(game));
-    if (canTurnOn && answer == count)
-    {
-        if (TurnOnDashLaunchSetting("autoswap"))
-            ShowMessageUI(Tr(STR_DISCS_SWAP_ON), Tr(STR_DISCS_SWAP_ON_DETAIL), NULL);
-        else
-            ShowMessageUI(Tr(STR_DISCS_SWAP_NOT_SAVED), Tr(STR_DISCS_AUTOSWAP_OFF), NULL);
-        return false;
-    }
-    if (answer < 0 || answer >= count)
-        return false;
-    if (answer > 0)
-    {
-        const InstalledDisc &picked = game.otherDiscs[answer - 1];
-        memcpy(disc.packagePath, picked.path, sizeof(disc.packagePath));
-        disc.folder = picked.folder;
-        disc.discNumber = picked.number;
-        disc.mediaId = picked.mediaId;
-    }
-    return true;
+    ReleaseDialogBackdrop();
+    return chosen;
 }
 
-// A on a library game, or Play on its page. Returns only if it didn't start,
-// having said so.
-static void PlayLibraryGame(const InstalledGame &listed)
+// Starts one disc, already chosen. Returns only if it didn't start.
+static void StartLibraryGame(const InstalledGame &game)
 {
-    InstalledGame game;
-    if (!PickGameDisc(listed, game))
-        return;
     if (game.contentType == GOD_CONTENT_XBOX_ORIGINAL && !XboxEmulatorReady(game.titleId))
         return;
     if (!ConfirmTrainerLaunch(game))
@@ -23446,6 +23888,16 @@ static void PlayLibraryGame(const InstalledGame &listed)
     ShowMessageUI(Tr(STR_COULDNT_START_THIS_GAME), game.displayName, Tr(STR_THE_CONSOLES_LOADER_REFUSED_IT));
 }
 
+// A on a library game, or Play on its page. Returns only if it didn't start,
+// having said so.
+static void PlayLibraryGame(const InstalledGame &listed)
+{
+    InstalledGame game;
+    if (!PickGameDisc(listed, game, false))
+        return;
+    StartLibraryGame(game);
+}
+
 // B on Home: the one way out of the app. Ending Omni360 takes the console
 // wherever DashLaunch says, which is the only exit now that Home is the
 // root - the Xbox Dashboard and settings.txt's "app:" places were a menu
@@ -23460,13 +23912,15 @@ enum ExitAction
     EXIT_TO_DASHBOARD,
     EXIT_TO_XBOX_DASHBOARD,
     EXIT_RESTART,
-    EXIT_TURN_OFF
+    EXIT_TURN_OFF,
+    EXIT_TO_FTP_FILE // SITE EXEC's, over FTP
 };
 static ExitAction g_exitAction = EXIT_NONE;
 
 // A tile's Turn off or Restart, once confirmed, or an app's "Turn on
 // sockpatch and restart": the main loop leaves as the Exit menu's would.
 static bool g_tileExitAsked = false;
+static char g_ftpExecPath[FTP_REQUEST_PATH_SIZE];
 
 static bool ExitMenu()
 {
@@ -23881,6 +24335,9 @@ static StoreGameView MakeStoreGameView(Shell &shell, const Library &lib)
     {
         view.buttons[STORE_GAME_BUTTON_VERSIONS] = g_storeVersions[shell.storeVersionChosen].label;
         view.versionPicker = StoreVersionCount() > 1;
+        static char place[96];
+        VersionPlace(view.buttons[STORE_GAME_BUTTON_VERSIONS], place, sizeof(place));
+        view.versionShort = place;
         view.buttonDisabled[STORE_GAME_BUTTON_VERSIONS] = !view.versionPicker;
     }
     view.buttons[STORE_GAME_BUTTON_DLC] = Tr(STR_DLC);
@@ -23998,6 +24455,19 @@ static StoreGameView MakeStoreGameView(Shell &shell, const Library &lib)
         // download, and DLC or a title update without the game is no use.
         view.unavailable = true;
         view.buttonDisabled[STORE_GAME_BUTTON_DLC] = view.buttonDisabled[STORE_GAME_BUTTON_UPDATES] = true;
+    }
+    if (g_storeArcade != NULL && ArcadeSetOf(g_storeArcade) == ARCADE_XBLA && g_storeArcade->item > 0)
+    {
+        // An Arcade game from an item of its own, not the collection's
+        // (make_xbla_titles.py's extras): so far only games that never came
+        // out, which Xbox Live's catalog may know nothing of. Said first,
+        // ahead of any synopsis, so nobody takes it for a release.
+        static char neverReleased[sizeof(g_gameAbout)];
+        _snprintf(neverReleased, sizeof(neverReleased), "%s%s%s", Tr(STR_ARCADE_NEVER_RELEASED),
+                  view.description != NULL && view.description[0] != '\0' ? "\n" : "",
+                  view.description != NULL ? view.description : "");
+        neverReleased[sizeof(neverReleased) - 1] = '\0';
+        view.description = neverReleased;
     }
     if (g_storeGame.titleId == 0 && g_storeArcade == NULL)
     {
@@ -24236,6 +24706,38 @@ static bool InstallArcadeGame(const char *authHeader)
     return AskViewQueue(message, g_storeArcade->titleId);
 }
 
+// An Arcade or indie game from the PC helper's page (StartPcQueueSync), on
+// the PC queue's thread: queued as InstallArcadeGame does, without asking -
+// the runtime first for an indie game. Once the pack installs, the download
+// queue tells the helper (PcHelperGameDone), which drops it from the page.
+static GameEnqueueResult QueuePcArcadeGame(const char *item, const char *file, const char *authHeader,
+                                           bool *handled)
+{
+    *handled = false;
+    const XblaGame *game = ArcadeGameByItemRar(item, file);
+    if (game == NULL)
+        return GAME_QUEUE_FULL; // a disc: not handled here
+    *handled = true;
+
+    if (ArcadeSetOf(game) == ARCADE_XBLIG)
+        QueueIndieRuntime(authHeader);
+    DlcRarMatch pack;
+    memset(&pack, 0, sizeof(pack));
+    _snprintf(pack.item, sizeof(pack.item), "%s", item);
+    pack.item[sizeof(pack.item) - 1] = '\0';
+    _snprintf(pack.filename, sizeof(pack.filename), "%s", game->rar);
+    pack.filename[sizeof(pack.filename) - 1] = '\0';
+    pack.size = game->size;
+    pack.score = 100;
+    switch (EnqueueDlcPack(pack, game->name, game->titleId, authHeader))
+    {
+    case ENQUEUE_ADDED:          return GAME_QUEUED;
+    case ENQUEUE_ALREADY_QUEUED: return GAME_ALREADY_QUEUED;
+    case ENQUEUE_UNAVAILABLE:    return GAME_INSTALLER_UNAVAILABLE;
+    default:                     return GAME_QUEUE_FULL;
+    }
+}
+
 // Before an Arcade compilation disc installs, from the Store or the drive:
 // it goes in as the games on it, not the disc's menu - see
 // InstallCompilationPackages. False if the user backed out.
@@ -24406,18 +24908,6 @@ static bool InstallStoreVersion(const Shell &shell, const Library &lib, const ch
             return true;
     }
 
-    const bool unpacks = ReleaseUnpacks(release);
-    if (unpacks)
-    {
-        char message[192];
-        TrFormat(message, sizeof(message), STR_RAR_ONLY, g_storeGame.name);
-        message[sizeof(message) - 1] = '\0';
-        if (!ShowConfirmUI(Tr(STR_SLOW_INSTALL), message,
-                           Tr(STR_IT_CAN_STILL_BE_INSTALLED),
-                           Tr(STR_INSTALL)))
-            return true;
-    }
-
     static QueueJobSnapshot jobs[MAX_GAME_JOBS];
     const int jobCount = SnapshotGameJobs(jobs, MAX_GAME_JOBS);
 
@@ -24432,6 +24922,13 @@ static bool InstallStoreVersion(const Shell &shell, const Library &lib, const ch
         char oldName[96], newName[96], message[320];
         VersionPlace(g_storeVersions[had].label, oldName, sizeof(oldName));
         VersionPlace(g_storeVersions[shell.storeVersionChosen].label, newName, sizeof(newName));
+        if (strcmp(oldName, newName) == 0)
+        {
+            // The same place's disc and its smaller download: the whole label.
+            _snprintf(oldName, sizeof(oldName), "%s", g_storeVersions[had].label);
+            _snprintf(newName, sizeof(newName), "%s", g_storeVersions[shell.storeVersionChosen].label);
+            oldName[sizeof(oldName) - 1] = newName[sizeof(newName) - 1] = '\0';
+        }
         TrFormat(message, sizeof(message), STR_REPLACE_VERSION_MESSAGE, oldName, g_storeGame.name, newName);
         message[sizeof(message) - 1] = '\0';
         if (!ShowConfirmUI(Tr(STR_REPLACE_VERSION_HEADING), message, Tr(STR_REPLACE_VERSION_NOTE), Tr(STR_REPLACE)))
@@ -24535,7 +25032,7 @@ static bool InstallStoreVersion(const Shell &shell, const Library &lib, const ch
     }
     else
         ShowShellToast(Tr(STR_ALREADY_IN_THE_QUEUE), g_storeGame.name, UI_TOAST_INFO);
-    return unpacks || compilation;
+    return compilation;
 }
 
 // Whether a title update's region ("World", "USA, Europe", none) is one the
@@ -24736,6 +25233,7 @@ static int g_homebrewRowStart[HOMEBREW_KIND_COUNT + 1];
 static FeaturedHomebrew g_featuredHomebrew[FEATURED_HOMEBREW_MAX];
 static StoreTileView g_featuredHomebrewTiles[FEATURED_HOMEBREW_MAX];
 static bool g_featuredHomebrewInstalled[FEATURED_HOMEBREW_MAX];
+static unsigned char g_featuredHomebrewPill[FEATURED_HOMEBREW_MAX]; // StoreTilePill: PC REQUIRED, NO RELEASE
 static int g_featuredHomebrewCount = 0;
 static unsigned long g_featuredHomebrewChanges = (unsigned long)-1;
 
@@ -24750,6 +25248,7 @@ static bool g_homebrewPorts = false;
 static int g_portOrder[FEATURED_HOMEBREW_MAX];
 static StoreTileView g_portGridTiles[FEATURED_HOMEBREW_MAX];
 static bool g_portGridInstalled[FEATURED_HOMEBREW_MAX];
+static unsigned char g_portGridPill[FEATURED_HOMEBREW_MAX];
 
 static bool HomebrewGrid()
 {
@@ -24758,7 +25257,7 @@ static bool HomebrewGrid()
 
 // The page's rows that have something in them, in order, as last drawn -
 // the grid's once a row of it - and the first of the grid's, or -1.
-static int g_homebrewShownRows[STORE_ROWS_MAX];
+static int g_homebrewShownRows[STORE_PAGE_ROWS_MAX];
 static int g_homebrewShownCount = 0;
 static int g_homebrewGridFirst = -1;
 
@@ -24849,8 +25348,8 @@ static void NameHomebrewCovers()
     // And which kind each shelf's are, for their banners.
     static const int kShelfBannerKinds[SHELF_COUNT] = { COVER_BANNER_KIND_APP, COVER_BANNER_KIND_HOMEBREW,
                                                         COVER_BANNER_KIND_EMULATOR, COVER_BANNER_KIND_PORT };
-    static unsigned long keys[SHELF_COUNT * MAX_SHELF_ITEMS];
-    static int kinds[SHELF_COUNT * MAX_SHELF_ITEMS];
+    static unsigned long keys[SHELF_COUNT * MAX_SHELF_ITEMS + FEATURED_HOMEBREW_MAX];
+    static int kinds[SHELF_COUNT * MAX_SHELF_ITEMS + FEATURED_HOMEBREW_MAX];
     int kept = 0;
     for (int s = 0; s < SHELF_COUNT && g_shelvesRead; ++s)
     {
@@ -24859,6 +25358,23 @@ static void NameHomebrewCovers()
             keys[kept] = g_shelves[s].coverKeys[i];
             kinds[kept++] = kShelfBannerKinds[s];
         }
+    }
+    // The Store's featured ones that aren't installed, by their entry's kind:
+    // otherwise a port no shelf has yet wears the homebrew banner.
+    const int installedKept = kept;
+    for (int i = 0; i < g_featuredHomebrewCount; ++i)
+    {
+        const int kind = g_featuredHomebrew[i].kind;
+        if (kind < 0 || kind >= SHELF_COUNT)
+            continue;
+        const unsigned long key = HomebrewCoverKey(g_featuredHomebrew[i].folder);
+        bool there = false;
+        for (int k = 0; k < installedKept && !there; ++k)
+            there = keys[k] == key;
+        if (there)
+            continue;
+        keys[kept] = key;
+        kinds[kept++] = kShelfBannerKinds[kind];
     }
     SetCoverBannerKinds(keys, kinds, kept);
 }
@@ -24890,6 +25406,12 @@ static void TakeFeaturedHomebrew()
         tile.name = g_featuredHomebrew[i].name;
         tile.letter = 0;
         tile.indie = false;
+        // A listed port with a copy someone else built can be got after all.
+        const bool copy = g_featuredHomebrew[i].listed && g_featuredHomebrew[i].copyPost[0] != '\0';
+        g_featuredHomebrewPill[i] = (unsigned char)(copy                               ? STORE_TILE_PILL_UNOFFICIAL
+                                                    : g_featuredHomebrew[i].listed     ? STORE_TILE_PILL_NO_RELEASE
+                                                    : g_featuredHomebrew[i].pcRequired ? STORE_TILE_PILL_PC_REQUIRED
+                                                                                       : STORE_TILE_PILL_NONE);
     }
     // A to Z, for the Ports page's grid.
     for (int i = 0; i < count; ++i)
@@ -24903,7 +25425,10 @@ static void TakeFeaturedHomebrew()
         g_portOrder[at] = i;
     }
     for (int i = 0; i < count; ++i)
+    {
         g_portGridTiles[i] = g_featuredHomebrewTiles[g_portOrder[i]];
+        g_portGridPill[i] = g_featuredHomebrewPill[g_portOrder[i]];
+    }
     NameHomebrewCovers();
     RefreshHomebrewPage(); // which of them are installed
 }
@@ -25052,6 +25577,7 @@ static StoreRowsView MakeHomebrewView(const Shell &shell)
     }
     view.featuredCount = heroCount;
     view.featuredInstalled = g_featuredHomebrewInstalled;
+    view.featuredTilePill = g_featuredHomebrewPill;
     view.featuredLabel = Tr(STR_STORE_FEATURED);
     const bool onHero = heroCount > 0 && shell.homebrewRow == HOMEBREW_ROW_HERO;
     view.featuredFocus = onHero ? shell.homebrewPlace : -1;
@@ -25075,7 +25601,7 @@ static StoreRowsView MakeHomebrewView(const Shell &shell)
             for (int i = 0; i < count; ++i)
                 g_portGridInstalled[i] = g_featuredHomebrewInstalled[g_portOrder[i]];
             g_homebrewGridFirst = g_homebrewShownCount;
-            for (int start = 0; start < count && g_homebrewShownCount < STORE_ROWS_MAX; start += across)
+            for (int start = 0; start < count && g_homebrewShownCount < STORE_PAGE_ROWS_MAX; start += across)
             {
                 const int v = g_homebrewShownCount++;
                 g_homebrewShownRows[v] = r;
@@ -25085,12 +25611,13 @@ static StoreRowsView MakeHomebrewView(const Shell &shell)
                 row.count = count - start < across ? count - start : across;
                 row.scroll = 0;
                 view.installed[v] = &g_portGridInstalled[start];
+                view.tilePill[v] = &g_portGridPill[start];
                 if (r == shell.homebrewRow && shell.homebrewPlace >= start && shell.homebrewPlace < start + across)
                     view.focusRow = v;
             }
             continue;
         }
-        if (g_homebrewShownCount >= STORE_ROWS_MAX)
+        if (g_homebrewShownCount >= STORE_PAGE_ROWS_MAX)
             break;
         const int v = g_homebrewShownCount++;
         g_homebrewShownRows[v] = r;
@@ -25100,6 +25627,7 @@ static StoreRowsView MakeHomebrewView(const Shell &shell)
             row.name = Tr(g_homebrewPorts ? STR_MORE_PORTS : STR_HOMEBREW_MORE_FEATURED);
             row.tiles = &g_featuredHomebrewTiles[STORE_FEATURED_MAX];
             view.installed[v] = &g_featuredHomebrewInstalled[STORE_FEATURED_MAX];
+            view.tilePill[v] = &g_featuredHomebrewPill[STORE_FEATURED_MAX];
         }
         else
         {
@@ -25165,33 +25693,111 @@ struct HomebrewShown
     int urlCount;
     const char *why;         // ...and this says why, under it all
     const FeaturedHomebrew *port; // a port's game, fetched with it; NULL for the rest
+    unsigned long long fileSize;  // urls[0]'s, when known; 0 if not
+    const unsigned long long *fileSizes; // each of urls' files' size, for a port of several; NULL for none
+    const InstalledGame *copy;    // the copy the library has, which Play starts; NULL for none
+    bool fromLibrary;             // opened from its library page: Y there is its Options
 };
 
-// A on an item: its details, and Install. Takes over the screen.
-static void ShowHomebrewDetails(Shell &shell, const HomebrewShown &item)
+static void PlayApp(const InstalledGame &app);
+
+// The copy of a Store item the library's page for its kind has: the one in
+// its folder under where its kind installs. NULL if there's none - or the
+// pages haven't been read yet.
+static const InstalledGame *ShelfCopyOf(int kind, const char *folder)
+{
+    if (kind < 0 || kind >= SHELF_COUNT || folder == NULL || folder[0] == '\0')
+        return NULL;
+    bool set;
+    char prefix[MAX_TEXT_LENGTH + 128];
+    _snprintf(prefix, sizeof(prefix), "%s\\%s\\", HomebrewKindFolder(kind, &set), folder);
+    prefix[sizeof(prefix) - 1] = '\0';
+    const size_t n = strlen(prefix);
+    const Shelf &shelf = g_shelves[kind];
+    for (int i = 0; i < shelf.count; ++i)
+    {
+        if (_strnicmp(shelf.items[i].packagePath, prefix, n) == 0)
+            return &shelf.items[i];
+    }
+    return NULL;
+}
+
+// What a page's buttons came to: nothing more to do, or its Options (Y, on
+// one opened from the library).
+enum ItemPageResult
+{
+    ITEM_PAGE_DONE,
+    ITEM_PAGE_OPTIONS
+};
+
+// What the copy's phone page sent, taken by the question's check each frame.
+static std::string g_phoneCopyAddress;
+static bool PhoneSentCopy()
+{
+    std::string secret, name;
+    return PhoneSignInDone(g_phoneCopyAddress, secret, name);
+}
+
+// Get it from Tokyo Games: a listed port's copy (Featured.h). Its download
+// is behind link shorteners only a person can get through, so it's done on
+// a phone: a QR code for a page that opens their post and takes the
+// MediaFire address it ends on, checked there. True with address set, as
+// MediaFireFileAddress makes it, once one's come.
+static bool AskForPortCopy(const FeaturedHomebrew &port, char *address, size_t size)
+{
+    SetPhoneCopy(port.name, port.copyBy, port.copyPost);
+    char url[96] = "";
+    const bool phone = StartPhoneSignIn(url, sizeof(url), PHONE_FORM_COPY);
+    const int qrSize = phone ? MakeSignInQr(url) : 0;
+    char scan[192] = "", heading[128], explain[500];
+    if (phone)
+        TrFormat(scan, sizeof(scan), STR_PORT_COPY_SCAN, url + 7); // without "http://", as it's typed
+    scan[sizeof(scan) - 1] = '\0';
+    TrFormat(heading, sizeof(heading), STR_PORT_GET_COPY, port.copyBy);
+    heading[sizeof(heading) - 1] = '\0';
+    TrFormat(explain, sizeof(explain), STR_PORT_COPY_EXPLAIN, port.copyBy);
+    explain[sizeof(explain) - 1] = '\0';
+    const char *labels[1] = { Tr(STR_NOT_NOW) };
+    g_phoneCopyAddress.clear();
+    int choice = ShowAlertQrUI(heading, explain, phone ? scan : NULL, labels, 1, 0, g_signInQr, qrSize,
+                               phone ? PhoneSentCopy : NULL);
+    if (choice != ALERT_CLOSED_BY_POLL && phone && PhoneSentCopy())
+        choice = ALERT_CLOSED_BY_POLL;
+    StopPhoneSignIn();
+    const bool sent = choice == ALERT_CLOSED_BY_POLL && !g_phoneCopyAddress.empty();
+    if (sent)
+    {
+        _snprintf(address, size, "%s", g_phoneCopyAddress.c_str());
+        address[size - 1] = '\0';
+    }
+    g_phoneCopyAddress.clear();
+    return sent;
+}
+
+// A on an item: its page, with Install - and Play, where it's installed.
+// Takes over the screen.
+static ItemPageResult ShowHomebrewDetails(Shell &shell, const HomebrewShown &item)
 {
     bool set;
     const char *kindFolder = HomebrewKindFolder(item.kind, &set);
     char mirror[MAX_TEXT_LENGTH];
     HomebrewMirror(mirror, sizeof(mirror));
 
+    // The page a game's is: the facts under its name, where it's from under
+    // them, and the rest in About.
     std::string body = item.description;
-    if (item.from != NULL && item.from[0] != '\0')
-        body = std::string(item.from) + (body.empty() ? "" : "\n\n") + body;
-    char facts[160] = "";
-    if (item.version[0] != '\0')
-        TrFormat(facts, sizeof(facts), STR_HOMEBREW_VERSION, item.version);
-    facts[sizeof(facts) - 1] = '\0';
+    char facts[200] = "";
     if (item.author[0] != '\0')
+        TrFormat(facts, sizeof(facts), STR_HOMEBREW_BY, item.author);
+    facts[sizeof(facts) - 1] = '\0';
+    if (item.version[0] != '\0')
     {
-        char by[96];
-        TrFormat(by, sizeof(by), STR_HOMEBREW_BY, item.author);
-        AppendText(facts, sizeof(facts), STORE_MIDDOT, by);
+        char version[64];
+        TrFormat(version, sizeof(version), STR_HOMEBREW_VERSION, item.version);
+        AppendText(facts, sizeof(facts), STORE_MIDDOT, version);
     }
     if (item.size[0] != '\0')
         AppendText(facts, sizeof(facts), STORE_MIDDOT, item.size);
-    if (facts[0] != '\0')
-        body = std::string(facts) + "\n\n" + body;
     if (item.port != NULL && item.port->gameCount > 0)
     {
         // The game it plays, which no other way of getting a port brings:
@@ -25229,20 +25835,144 @@ static void ShowHomebrewDetails(Shell &shell, const HomebrewShown &item)
     if (mirror[0] != '\0')
         AppendText(foot, sizeof(foot), "  -  ", "from your test mirror");
 
-    if (item.urls == NULL)
+    StoreItemPageView page;
+    memset(&page, 0, sizeof(page));
+    page.artKey = HomebrewCoverKey(item.folder);
+    page.name = item.title;
+    page.meta = facts[0] != '\0' ? facts : NULL;
+    page.line = item.from;
+    if (item.fromLibrary)
+        page.yLabel = TrW(STR_OPTIONS);
+    // Play first, where the library has it to start - copied, as the page's
+    // own loop runs before it starts.
+    InstalledGame copy;
+    const bool playable = item.copy != NULL;
+    if (playable)
+        copy = *item.copy;
+    int n = 0;
+    if (playable)
     {
-        // Nothing to install yet: the details, and why.
-        ShowNotesUI(Tr(kHomebrewHeadings[item.kind]), item.title, body.c_str(),
-                    item.why != NULL ? item.why : foot);
-        return;
+        page.buttons[n] = Tr(STR_PLAY);
+        page.actionLabels[n++] = TrW(STR_PLAY);
     }
-    if (!ShowNotesUI(Tr(kHomebrewHeadings[item.kind]), item.title, body.c_str(), foot,
-                     item.installed ? TrW(STR_INSTALL_AGAIN) : TrW(STR_INSTALL)))
-        return;
+    // Then what else there is to do with it: the button after Play, or the
+    // only one. Not available only where there's no Play either.
+    bool installs = false;
+    int copyButton = -1; // Get it from Tokyo Games, a listed port's copy
+    char copyLabel[96];
+    WCHAR copyLabelW[96];
+    if (item.port != NULL && item.port->listed)
+    {
+        // Nothing to install yet: what it is, and where its maker posts it.
+        char follow[300];
+        TrFormat(follow, sizeof(follow), STR_PORT_NO_RELEASE_FOLLOW, item.port->page);
+        follow[sizeof(follow) - 1] = '\0';
+        page.pill = STORE_TILE_PILL_NO_RELEASE;
+        if (item.port->copyPost[0] != '\0')
+        {
+            page.pill = STORE_TILE_PILL_UNOFFICIAL;
+            // A copy someone else built and shares: said plainly, with what
+            // to know about it, and Get it from them where Install goes.
+            char unofficial[400];
+            TrFormat(unofficial, sizeof(unofficial), STR_PORT_COPY_UNOFFICIAL, item.port->copyBy);
+            unofficial[sizeof(unofficial) - 1] = '\0';
+            body += std::string("\n\n") + unofficial;
+            if (item.port->copyNote[0] != '\0')
+                body += std::string(" ") + item.port->copyNote;
+            body += std::string("\n\n") + (item.installed ? foot : follow);
+            TrFormat(copyLabel, sizeof(copyLabel), STR_PORT_GET_COPY, item.port->copyBy);
+            copyLabel[sizeof(copyLabel) - 1] = '\0';
+            Utf8ToWideText(copyLabel, copyLabelW, 96);
+            installs = true;
+            copyButton = n;
+            page.buttons[n] = copyLabel;
+            page.actionLabels[n++] = copyLabelW;
+            page.firstGreen = !playable && !item.installed;
+        }
+        else
+        {
+            body += std::string("\n\n") + (item.installed ? foot : follow);
+            if (!playable)
+            {
+                page.buttons[n] = Tr(STR_NOT_AVAILABLE);
+                page.buttonDisabled[n++] = true;
+            }
+        }
+    }
+    else if (item.port != NULL && item.port->pcRequired && !item.port->pcInstalls)
+    {
+        // Made on a PC from your own copy, with nothing on the console to
+        // install: what to do there, and where its folder goes once it's
+        // made - it's installed from then on. The button shows the steps.
+        body += std::string("\n\n") + Tr(STR_PORT_PC_STEPS) + "\n" + item.port->pc.steps;
+        page.pill = STORE_TILE_PILL_PC_REQUIRED;
+        // One that plays from the USB drive its installer makes (Halo 360
+        // FPS) has no folder to copy to Ports.
+        if (item.port->pcUsb)
+            TrFormat(foot, sizeof(foot), STR_PORT_PC_PLAYS_FROM_USB);
+        else if (!item.installed)
+            TrFormat(foot, sizeof(foot), STR_PORT_PC_COPY_TO, kindFolder, item.folder);
+        foot[sizeof(foot) - 1] = '\0';
+        body += std::string("\n\n") + foot;
+        page.buttons[n] = Tr(STR_PORT_SET_UP_ON_PC);
+        page.actionLabels[n] = TrW(STR_PORT_SET_UP_ON_PC);
+        page.buttonShowsAbout[n++] = true;
+    }
+    else
+    {
+        if (item.port != NULL && item.port->pcRequired)
+        {
+            // One that installs its console part says where the PC's files
+            // go after.
+            body += std::string("\n\n") + Tr(STR_PORT_PC_STEPS) + "\n" + item.port->pc.steps;
+            page.pill = STORE_TILE_PILL_PC_REQUIRED;
+            if (!item.installed)
+            {
+                TrFormat(foot, sizeof(foot), STR_PORT_PC_INSTALL_THEN, kindFolder, item.folder);
+                foot[sizeof(foot) - 1] = '\0';
+            }
+        }
+        if (item.urls == NULL)
+        {
+            // Nothing to install yet: the details, and why.
+            body += std::string("\n\n") + (item.why != NULL ? item.why : foot);
+            if (!playable)
+            {
+                page.buttons[n] = Tr(STR_NOT_AVAILABLE);
+                page.buttonDisabled[n++] = true;
+            }
+        }
+        else
+        {
+            body += std::string("\n\n") + foot;
+            installs = true;
+            page.buttons[n] = item.installed ? Tr(STR_INSTALL_AGAIN) : Tr(STR_INSTALL);
+            page.actionLabels[n++] = item.installed ? TrW(STR_INSTALL_AGAIN) : TrW(STR_INSTALL);
+            page.firstGreen = !playable && !item.installed;
+        }
+    }
+    page.about = body.c_str();
+
+    const int chosen = ShowStoreItemPageUI(page);
+    if (chosen == STORE_ITEM_Y)
+        return ITEM_PAGE_OPTIONS;
+    if (chosen < 0)
+        return ITEM_PAGE_DONE;
+    if (playable && chosen == 0)
+    {
+        PlayApp(copy);
+        return ITEM_PAGE_DONE;
+    }
+    if (!installs)
+        return ITEM_PAGE_DONE;
     if (item.installed &&
         !ShowConfirmUI(Tr(STR_INSTALL_AGAIN_2), item.title,
                        Tr(STR_FILES_IT_BRINGS_ARE_REPLACED), Tr(STR_INSTALL)))
-        return;
+        return ITEM_PAGE_DONE;
+    // A copy's file is the one the phone sends: its MediaFire page.
+    char copyAddress[256] = "";
+    if (chosen == copyButton && !AskForPortCopy(*item.port, copyAddress, sizeof(copyAddress)))
+        return ITEM_PAGE_DONE;
 
     // The first of its kind: its install folder is looked in once it's
     // there, so the pages are read again and its page turns up in the
@@ -25251,7 +25981,7 @@ static void ShowHomebrewDetails(Shell &shell, const HomebrewShown &item)
     // for here if there are none, as any download from it does.
     char auth[IAS3_AUTH_HEADER_MAX] = "";
     if (item.port != NULL && item.port->gameCount > 0 && !GetArchiveOrgAuthHeader(auth, sizeof(auth)))
-        return;
+        return ITEM_PAGE_DONE;
 
     if (!set)
         shell.rescanShelves = true;
@@ -25265,23 +25995,34 @@ static void ShowHomebrewDetails(Shell &shell, const HomebrewShown &item)
         spec.urls[u][sizeof(spec.urls[u]) - 1] = '\0';
     }
     spec.urlCount = item.urlCount < HOMEBREW_MAX_URLS ? item.urlCount : HOMEBREW_MAX_URLS;
+    if (copyAddress[0] != '\0')
+    {
+        _snprintf(spec.urls[0], sizeof(spec.urls[0]), "%s", copyAddress);
+        spec.urls[0][sizeof(spec.urls[0]) - 1] = '\0';
+        spec.urlCount = 1;
+    }
     _snprintf(spec.kindFolder, sizeof(spec.kindFolder), "%s", kindFolder);
     _snprintf(spec.folder, sizeof(spec.folder), "%s", item.folder);
     _snprintf(spec.mirror, sizeof(spec.mirror), "%s", mirror);
     spec.title[sizeof(spec.title) - 1] = spec.kindFolder[sizeof(spec.kindFolder) - 1] = '\0';
     spec.folder[sizeof(spec.folder) - 1] = spec.mirror[sizeof(spec.mirror) - 1] = '\0';
+    spec.size = spec.urlCount == 1 ? item.fileSize : 0;
+    for (int u = 0; item.fileSizes != NULL && u < spec.urlCount; ++u)
+        spec.sizes[u] = item.fileSizes[u];
     if (item.port != NULL)
     {
         const FeaturedHomebrew &port = *item.port;
         memcpy(spec.unpack, port.unpack, sizeof(spec.unpack));
+        memcpy(spec.xex, port.xex, sizeof(spec.xex));
         memcpy(spec.games, port.games, sizeof(spec.games));
         spec.gameCount = port.gameCount;
     }
     ReportEnqueue(EnqueueHomebrew(spec, auth), item.title);
+    return ITEM_PAGE_DONE;
 }
 
-// A on one of the ConsoleMods repo's.
-static void ShowHomebrewItem(Shell &shell, int index)
+// A on one of the ConsoleMods repo's - or X on its copy in the library.
+static ItemPageResult ShowHomebrewItem(Shell &shell, int index, bool installed, bool fromLibrary)
 {
     const HomebrewItem &item = kHomebrewItems[index];
     HomebrewShown shown;
@@ -25293,17 +26034,19 @@ static void ShowHomebrewItem(Shell &shell, int index)
     shown.description = item.description;
     shown.folder = item.folder;
     shown.kind = item.kind;
-    shown.installed = g_homebrewInstalled[index];
+    shown.installed = installed;
     shown.urls = &kHomebrewUrls[item.firstUrl];
     shown.urlCount = item.urlCount;
-    ShowHomebrewDetails(shell, shown);
+    shown.copy = installed ? ShelfCopyOf(item.kind, item.folder) : NULL;
+    shown.fromLibrary = fromLibrary;
+    return ShowHomebrewDetails(shell, shown);
 }
 
 // A on a featured one: from its latest release on GitHub - or, while that
-// isn't known, its details and why it can't be installed yet.
-static void ShowFeaturedHomebrew(Shell &shell, int index)
+// isn't known, its details and why it can't be installed yet. X on its copy
+// in the library too.
+static ItemPageResult ShowFeaturedEntry(Shell &shell, const FeaturedHomebrew &item, bool installed, bool fromLibrary)
 {
-    const FeaturedHomebrew &item = g_featuredHomebrew[index];
     if (item.release == FEATURED_RELEASE_FAILED)
         LookUpFeaturedHomebrew(); // again, for when this closes
 
@@ -25311,11 +26054,19 @@ static void ShowFeaturedHomebrew(Shell &shell, int index)
     const char *version = item.version;
     if ((version[0] == 'v' || version[0] == 'V') && isdigit((unsigned char)version[1]))
         version++;
+    // A PC port's release is a converter or an installer for the PC, unless
+    // it installs: its size isn't what goes on the console.
     char size[64] = "";
-    if (item.size > 0)
+    if (item.size > 0 && (!item.pcRequired || item.pcInstalls))
         FormatBytes(item.size, size, sizeof(size));
-    char from[200];
-    if (item.repo[0] == '\0')
+    char from[200] = "";
+    if (item.listed)
+    {
+        // Its maker's page says where it's from, under the details.
+        if (item.repo[0] != '\0')
+            TrFormat(from, sizeof(from), STR_HOMEBREW_FROM_GITHUB, item.repo);
+    }
+    else if (item.repo[0] == '\0')
     {
         // A port on Internet Archive: its item, the part of the address
         // after download/.
@@ -25344,13 +26095,33 @@ static void ShowFeaturedHomebrew(Shell &shell, int index)
     shown.from = from;
     shown.folder = item.folder;
     shown.kind = item.kind;
-    shown.installed = g_featuredHomebrewInstalled[index];
+    shown.installed = installed;
+    shown.copy = installed ? ShelfCopyOf(item.kind, item.folder) : NULL;
+    shown.fromLibrary = fromLibrary;
     shown.port = item.kind == HOMEBREW_KIND_PORT ? &item : NULL;
     const char *url = item.url;
-    if (item.release == FEATURED_RELEASE_FOUND)
+    // A port of several loose files: each from the release that has it.
+    char fileUrls[PORT_FILES_MAX][256];
+    const char *fileUrlList[PORT_FILES_MAX];
+    if (item.release == FEATURED_RELEASE_FOUND && item.fileCount > 0)
+    {
+        for (int f = 0; f < item.fileCount && f < PORT_FILES_MAX; ++f)
+        {
+            _snprintf(fileUrls[f], sizeof(fileUrls[f]), "https://github.com/%s/releases/download/%s/%s", item.repo,
+                      item.fileTags[f], item.files[f]);
+            fileUrls[f][sizeof(fileUrls[f]) - 1] = '\0';
+            fileUrlList[f] = fileUrls[f];
+        }
+        shown.urls = fileUrlList;
+        shown.urlCount = item.fileCount;
+        shown.fileSizes = item.fileSizes;
+        shown.fileSize = item.size;
+    }
+    else if (item.release == FEATURED_RELEASE_FOUND)
     {
         shown.urls = &url;
         shown.urlCount = 1;
+        shown.fileSize = item.size;
     }
     else
     {
@@ -25358,7 +26129,12 @@ static void ShowFeaturedHomebrew(Shell &shell, int index)
                        : item.release == FEATURED_RELEASE_FAILED ? STR_HOMEBREW_GITHUB_UNREACHABLE
                                                                  : STR_HOMEBREW_ASKING_GITHUB);
     }
-    ShowHomebrewDetails(shell, shown);
+    return ShowHomebrewDetails(shell, shown);
+}
+
+static void ShowFeaturedHomebrew(Shell &shell, int index)
+{
+    ShowFeaturedEntry(shell, g_featuredHomebrew[index], g_featuredHomebrewInstalled[index], false);
 }
 
 // A on the front page. True if something took over the screen.
@@ -25523,6 +26299,8 @@ static void PublishSidebar(const Shell &shell, const Library &lib)
     sidebar.homebrewCount = g_shelvesRead ? g_shelves[SHELF_HOMEBREW].count : 0;
     sidebar.emulatorsCount = g_shelvesRead ? g_shelves[SHELF_EMULATORS].count : 0;
     sidebar.portsCount = g_shelvesRead ? g_shelves[SHELF_PORTS].count : 0;
+    for (int k = 0; k < 4; ++k)
+        sidebar.kindCounts[k] = g_kindCount[LIBRARY_FILTER_360 + k];
     for (int p = 0; p < SHELL_PAGE_COUNT; ++p)
         sidebar.hidden[p] = PageHidden((ShellPage)p);
     sidebar.queueCount = PendingDownloadCount() + PendingDiscJobCount() + PendingGameJobCount() + PendingFileJobCount();
@@ -25582,7 +26360,7 @@ static void PublishSidebar(const Shell &shell, const Library &lib)
             // Downloading: the numbers say it, and the green says through the
             // PC - the card's longer line wouldn't fit the sidebar.
             char speed[32];
-            FormatBytes(job.bytesPerSec, speed, sizeof(speed));
+            FormatSpeed(job.bytesPerSec, speed, sizeof(speed));
             TrFormat(sidebar.queueNumbers, sizeof(sidebar.queueNumbers), STR_SIDEBAR_QUEUE_NUMBERS,
                      TrNum((int)(job.fraction * 100.0f)), speed);
             sidebar.queueNumbers[sizeof(sidebar.queueNumbers) - 1] = '\0';
@@ -26620,8 +27398,14 @@ static void FillHomeTileViews(HomePageView &view, const Shell &shell, const Libr
         unsigned long want = 0;
         if (tile.kind == UI_TILE_KIND_GAME)
             want = tile.titleId;
-        else if (tile.kind == UI_TILE_KIND_RECENT && tile.recent < g_recentCount)
-            want = g_recents[tile.recent].titleId;
+        else if (tile.kind == UI_TILE_KIND_RECENT)
+        {
+            // The nth game played: an app played between them isn't one -
+            // Recents.txt has those too, by their cover keys.
+            for (int k = 0, n = 0; k < g_recentCount && want == 0; ++k)
+                if (!IsHomebrewCoverKey(g_recents[k].titleId) && n++ == tile.recent)
+                    want = g_recents[k].titleId;
+        }
         if (tile.kind == UI_TILE_KIND_GAME || tile.kind == UI_TILE_KIND_RECENT)
         {
             for (int g = 0; g < lib.count && v.titleId == 0; ++g)
@@ -26985,9 +27769,13 @@ static int CarouselOrder(const Library &lib, int *out, int most)
         const int games = cachedCount;
         // Favourites and a collection take apps from every page, by their marks.
         const bool byMarks = g_shelvesRead && (show == CAROUSEL_SHOW_FAVOURITES || ShowIsCollection(show));
+        // Recently played (All games by Played lately) takes the ports
+        // played too: they're games, though their page is the Ports one.
+        const bool playedPorts = show == CAROUSEL_SHOW_ALL && g_carouselOrder == 1;
         for (int sh = 0; sh < SHELF_COUNT; ++sh)
         {
-            if (!byMarks && !ShowTakesShelf(show, sh))
+            const bool onlyPlayed = playedPorts && sh == SHELF_PORTS && g_shelvesRead;
+            if (!byMarks && !ShowTakesShelf(show, sh) && !onlyPlayed)
                 continue;
             for (int i = 0; i < g_shelves[sh].count && cachedCount < HOME_TILES_MAX; ++i)
             {
@@ -27003,7 +27791,7 @@ static int CarouselOrder(const Library &lib, int *out, int most)
                 if (g_carouselOrder == 1)
                 {
                     FILETIME played;
-                    if (app.titleId != 0 && LastPlayedOf(app.titleId, &played))
+                    if (LastPlayedOf(g_shelves[sh].coverKeys[i], &played))
                         t = ((unsigned long long)played.dwHighDateTime << 32) | played.dwLowDateTime;
                 }
                 else if (g_carouselOrder == 2)
@@ -27016,6 +27804,8 @@ static int CarouselOrder(const Library &lib, int *out, int most)
                         t = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
                     }
                 }
+                if (onlyPlayed && t == 0)
+                    continue; // a port never played isn't a recent one
                 when[cachedCount] = t;
                 cached[cachedCount++] = ShelfEntry(sh, i);
             }
@@ -27302,6 +28092,16 @@ static void FollowCarouselPage(Shell &shell)
         else if (!g_pageCarousels[g_carouselPage].on)
             UseCarouselPage(shell, 0);
     }
+    // Page 1's first carousel is the one in use at the start, and it may have
+    // been taken away with another left on its page. That one, then: with one
+    // that's off in use, the D-pad couldn't get down off the page buttons
+    // (issue #209).
+    if (!g_pageCarousels[g_carouselPage].on)
+    {
+        const int left = FirstCarouselOn(UI_HOME_CAROUSEL_SLOT_PAGE(g_carouselPage));
+        if (left >= 0)
+            UseCarouselPage(shell, left);
+    }
     const int page = HomeFocusPage(shell);
     if (page >= 0 && page != UI_HOME_CAROUSEL_SLOT_PAGE(g_carouselPage) && FirstCarouselOn(page) >= 0)
         UseCarouselPage(shell, FirstCarouselOn(page));
@@ -27534,7 +28334,7 @@ static void FocusLastPlayedOnHome(Shell &shell, const Library &lib)
     for (int i = 0; i < view.recentCount; ++i)
     {
         const HomeRecentView &tile = view.recents[i];
-        if (!tile.disc && !tile.app && !tile.favourites && tile.titleId == g_recents[0].titleId)
+        if (!tile.disc && !tile.favourites && tile.titleId == g_recents[0].titleId) // an app's is its cover key
         {
             shell.homeSelected = i;
             return;
@@ -29307,6 +30107,7 @@ static void MoveGameToDefault(const InstalledGame &game, const char *shown, cons
     static char sources[MAX_MOVE_DISCS][MAX_TEXT_LENGTH];
     static char dests[MAX_MOVE_DISCS][MAX_TEXT_LENGTH];
     bool cleanParents[MAX_MOVE_DISCS];
+    int numbers[MAX_MOVE_DISCS]; // which disc each is
     int moveCount = 0;
     char displayDest[MAX_TEXT_LENGTH] = "";
 
@@ -29398,6 +30199,8 @@ static void MoveGameToDefault(const InstalledGame &game, const char *shown, cons
         _snprintf(dests[moveCount], MAX_TEXT_LENGTH, "%s", destFolder);
         dests[moveCount][MAX_TEXT_LENGTH - 1] = '\0';
         cleanParents[moveCount] = !isFolder;
+        const int number = (d == 0) ? game.discNumber : game.otherDiscs[d - 1].number;
+        numbers[moveCount] = number > 0 ? number : d + 1;
         moveCount++;
     }
 
@@ -29407,10 +30210,42 @@ static void MoveGameToDefault(const InstalledGame &game, const char *shown, cons
         return;
     }
 
+    // A grouped game: pick one disc or confirm every disc, so Move never
+    // quietly takes the wrong one.
+    if (game.otherDiscCount > 0 && moveCount > 1)
+    {
+        const char *pickLabels[MAX_MOVE_DISCS + 1];
+        const char *pickNotes[MAX_MOVE_DISCS + 1];
+        char discPick[MAX_MOVE_DISCS][48];
+        pickLabels[0] = Tr(STR_MOVE_ALL_DISCS);
+        pickNotes[0] = Tr(STR_MOVE_ALL_DISCS_NOTE);
+        for (int d = 0; d < moveCount; ++d)
+        {
+            TrFormat(discPick[d], sizeof(discPick[d]), STR_GAME_DETAILS_DISC, TrNum(numbers[d]));
+            discPick[d][sizeof(discPick[d]) - 1] = '\0';
+            pickLabels[d + 1] = discPick[d];
+            pickNotes[d + 1] = sources[d];
+        }
+        const int picked = ShowAlertListExUI(Tr(STR_MOVE_TO_DEFAULT), shown, pickLabels, pickNotes, moveCount + 1, 0,
+                                             NULL, NULL, true);
+        if (picked < 0)
+            return;
+        if (picked > 0)
+        {
+            memcpy(sources[0], sources[picked - 1], MAX_TEXT_LENGTH);
+            memcpy(dests[0], dests[picked - 1], MAX_TEXT_LENGTH);
+            cleanParents[0] = cleanParents[picked - 1];
+            moveCount = 1;
+        }
+    }
+
     // Gigabytes, maybe to another drive: said first, with where to.
     {
         char message[MAX_TEXT_LENGTH + 64];
-        TrFormat(message, sizeof(message), STR_MOVE_TO_DEFAULT_CONFIRM, displayDest);
+        if (game.otherDiscCount > 0 && moveCount > 1)
+            TrFormat(message, sizeof(message), STR_MOVE_ALL_DISCS_CONFIRM, displayDest);
+        else
+            TrFormat(message, sizeof(message), STR_MOVE_TO_DEFAULT_CONFIRM, displayDest);
         message[sizeof(message) - 1] = '\0';
         if (!ShowConfirmUI(shown, message, Tr(STR_MOVE_TO_DEFAULT_CONFIRM_DETAIL), Tr(STR_FILES_MOVE)))
             return;
@@ -29487,6 +30322,7 @@ static void LibraryGameOptions(Shell &shell, Library &lib, int index, const char
         OPTION_TRAINER_FROM_DRIVE,
         OPTION_CHANGE_BANNER,
         OPTION_HIDE,
+        OPTION_DISCS,
         OPTION_DETAILS,
         OPTION_MOVE_DEFAULT,
         OPTION_MANAGE,
@@ -29574,6 +30410,15 @@ static void LibraryGameOptions(Shell &shell, Library &lib, int index, const char
     // away from the rows pressed most.
     labels[count] = Tr(hidden ? STR_UNHIDE_GAME : STR_HIDE_GAME);
     options[count++] = OPTION_HIDE;
+    char discsLabel[48];
+    discsLabel[0] = '\0';
+    if (lib.games[index].otherDiscCount > 0)
+    {
+        TrFormat(discsLabel, sizeof(discsLabel), STR_DISCS_COUNT, TrNum(1 + lib.games[index].otherDiscCount));
+        discsLabel[sizeof(discsLabel) - 1] = '\0';
+        labels[count] = discsLabel;
+        options[count++] = OPTION_DISCS;
+    }
     // Where it is and its IDs (#116), for FTP and telling releases apart.
     labels[count] = Tr(STR_GAME_DETAILS);
     options[count++] = OPTION_DETAILS;
@@ -29637,6 +30482,7 @@ static void LibraryGameOptions(Shell &shell, Library &lib, int index, const char
         case OPTION_GET_TRAINER:
         case OPTION_TRAINER_FROM_DRIVE: icons[i] = UI_ICON_TRAINER; break;
         case OPTION_HIDE:              icons[i] = hidden ? UI_ICON_SHOW : UI_ICON_HIDE; break;
+        case OPTION_DISCS:             icons[i] = UI_ICON_FILE; break;
         case OPTION_DETAILS:           icons[i] = UI_ICON_FILE; break;
         case OPTION_MOVE_DEFAULT:      icons[i] = UI_ICON_MOVE; break;
         case OPTION_MANAGE:            icons[i] = UI_ICON_STORAGE; break;
@@ -29673,6 +30519,15 @@ static void LibraryGameOptions(Shell &shell, Library &lib, int index, const char
         ChangeGameArt(titleId != 0 ? titleId : artKey, shown, true, artKey);
     else if (picked >= 0 && options[picked] == OPTION_LAUNCH_FILE)
         ChooseLaunchFile(titleId, launchFolder, shown);
+    else if (picked >= 0 && options[picked] == OPTION_DISCS)
+    {
+        InstalledGame disc;
+        if (PickGameDisc(lib.games[index], disc, true))
+        {
+            StartLibraryGame(disc);
+            return;
+        }
+    }
     else if (picked >= 0 && options[picked] == OPTION_DETAILS)
         ShowGameDetails(lib.games[index], shown);
     else if (picked >= 0 && options[picked] == OPTION_COLLECTIONS)
@@ -30132,6 +30987,7 @@ static void UpdateLibraryFilters(Shell &shell, const Library &lib)
     }
     int perKind[LIBRARY_FILTER_COUNT] = { 0 };
     g_filterShown = 0;
+    // Counted for the sidebar's kinds below.
     for (int n = 0; n < lib.count; ++n)
     {
         const int i = SortedGame(n, lib.count); // in the sort's order
@@ -30182,6 +31038,9 @@ static void UpdateLibraryFilters(Shell &shell, const Library &lib)
     int kinds = 0;
     for (int k = LIBRARY_FILTER_ALL + 1; k < LIBRARY_FILTER_HIDDEN; ++k)
         kinds += perKind[k] > 0 ? 1 : 0;
+    for (int k = 0; k < LIBRARY_FILTER_COUNT; ++k)
+        g_kindCount[k] = perKind[k];
+    g_kindTypes = kinds;
     g_filterOfferedCount = 0;
     if (kinds >= 2 || perKind[LIBRARY_FILTER_HIDDEN] > 0)
     {
@@ -30440,6 +31299,67 @@ static bool DiscArtOptions(const Shell &shell)
 
 // Y on an app, homebrew or emulator: rename it, as a game can be. There's
 // no favourite here - Favorites is a page of games.
+// X on an item on the Apps, Homebrew, Emulators or Ports page: its page.
+// The Store's, where its lists have it - in the folder the Store installs it
+// to - with Play first; otherwise one of what the library knows of it.
+static ItemPageResult OpenShelfItemPage(Shell &shell, Shelf &shelf, int kind)
+{
+    if (shelf.selected < 0 || shelf.selected >= shelf.count)
+        return ITEM_PAGE_DONE;
+    const InstalledGame *chosen = &shelf.items[shelf.selected];
+
+    // Every featured entry, not only those of the Store page's mode.
+    static FeaturedHomebrew all[FEATURED_HOMEBREW_MAX]; // too big for the stack
+    unsigned long changes = 0;
+    LookUpFeaturedHomebrew(); // their releases, if nobody has asked yet
+    const int count = GetFeaturedHomebrew(all, FEATURED_HOMEBREW_MAX, &changes);
+    for (int i = 0; i < count; ++i)
+    {
+        if (all[i].kind == kind && ShelfCopyOf(kind, all[i].folder) == chosen)
+            return ShowFeaturedEntry(shell, all[i], true, true);
+    }
+    for (int i = 0; i < HOMEBREW_ITEM_COUNT; ++i)
+    {
+        if (kHomebrewItems[i].kind == kind && ShelfCopyOf(kind, kHomebrewItems[i].folder) == chosen)
+            return ShowHomebrewItem(shell, i, true, true);
+    }
+
+    // One the Store hasn't got - copied on by hand: its name, its art as its
+    // tile has it, time played, and where it is.
+    const InstalledGame item = *chosen;
+    char name[256];
+    _snprintf(name, sizeof(name), "%s", ShownName(item));
+    name[sizeof(name) - 1] = '\0';
+    char played[48];
+    const char *playedLine = item.titleId != 0 ? PlayTimeLine(item.titleId, played, sizeof(played)) : NULL;
+    char about[MAX_TEXT_LENGTH * 2];
+    _snprintf(about, sizeof(about), "%s: %s", Tr(STR_ADDON_LOCATION), item.packagePath);
+    about[sizeof(about) - 1] = '\0';
+    if (item.titleId != 0)
+    {
+        char id[64];
+        _snprintf(id, sizeof(id), "%s: %08lX", Tr(STR_ADDON_TITLE_ID), item.titleId);
+        id[sizeof(id) - 1] = '\0';
+        AppendText(about, sizeof(about), "\n", id);
+    }
+
+    StoreItemPageView page;
+    memset(&page, 0, sizeof(page));
+    page.artKey = shelf.coverKeys[shelf.selected];
+    page.name = name;
+    page.meta = playedLine;
+    page.buttons[0] = Tr(STR_PLAY);
+    page.actionLabels[0] = TrW(STR_PLAY);
+    page.yLabel = TrW(STR_OPTIONS);
+    page.about = about;
+    const int answer = ShowStoreItemPageUI(page);
+    if (answer == STORE_ITEM_Y)
+        return ITEM_PAGE_OPTIONS;
+    if (answer == 0)
+        PlayApp(item);
+    return ITEM_PAGE_DONE;
+}
+
 static void ShelfItemOptions(Shelf &shelf)
 {
     if (shelf.selected < 0 || shelf.selected >= shelf.count)
@@ -30622,6 +31542,9 @@ static void PlayApp(const InstalledGame &app)
     if (!ConfirmLeaving())
         return;
     dprintf("Starting app: %s (%s)\n", app.displayName, app.packagePath);
+    // Home's Recently played, as a game is: by its cover's key, which is its
+    // tile's - an app's own title ID is often shared, or none.
+    NoteGamePlayed(HomebrewCoverKey(app.displayName), 0);
     RenderLaunchFrame(Tr(STR_STARTING), app.displayName, app.titleId);
     LaunchApp(app.packagePath);
     ShowMessageUI(Tr(STR_COULDNT_START_IT), app.displayName, Tr(STR_THE_CONSOLES_LOADER_REFUSED_IT));
@@ -31200,27 +32123,29 @@ static int HomeFocusSpots(const HomePageView &home, HomeFocusSpot *out)
             if (got)
                 ADD_SPOT(kWidgets[i], c, UiHomePartPage(UiHomeFocusPart(kWidgets[i], c)));
         }
+    // The one in use has no place while it's off - page 1 with its carousel
+    // taken away - and the other pages' can still be gone to.
     float gx, gy, gw, gh, hereX, hereY;
-    if (UiHomeGamesRect(&gx, &gy, &gw, &gh))
+    const bool inUse = UiHomeGamesRect(&gx, &gy, &gw, &gh);
+    UiHomePageShift(UI_HOME_CAROUSEL_SLOT_PAGE(g_carouselPage), &hereX, &hereY);
+    for (int slot = 0; slot < UI_HOME_CAROUSEL_SLOTS; ++slot)
     {
-        UiHomePageShift(UI_HOME_CAROUSEL_SLOT_PAGE(g_carouselPage), &hereX, &hereY);
-        for (int slot = 0; slot < UI_HOME_CAROUSEL_SLOTS; ++slot)
+        const int p = UI_HOME_CAROUSEL_SLOT_PAGE(slot);
+        if (slot == g_carouselPage || !g_pageCarousels[slot].on || !UiHomePageExists(lay, p))
+            continue;
+        if (!UiHomeGhostRect(slot, &x, &y, &w, &h))
         {
-            const int p = UI_HOME_CAROUSEL_SLOT_PAGE(slot);
-            if (slot == g_carouselPage || !g_pageCarousels[slot].on || !UiHomePageExists(lay, p))
-                continue;
-            if (!UiHomeGhostRect(slot, &x, &y, &w, &h))
-            {
-                // Not drawn: where the one in use would be on its page.
-                float sx, sy;
-                UiHomePageShift(p, &sx, &sy);
-                x = gx - hereX + sx;
-                y = gy - hereY + sy;
-                w = gw;
-                h = gh;
-            }
-            ADD_SPOT(HOME_FOCUS_RECENTS, 1000 + slot, p);
+            // Not drawn: where the one in use would be on its page, or with
+            // none in use, across the middle of it.
+            float sx, sy, pw, ph;
+            UiHomePageShift(p, &sx, &sy);
+            UiHomePageSize(&pw, &ph);
+            x = sx + (inUse ? gx - hereX : 0.0f);
+            y = sy + (inUse ? gy - hereY : ph * 0.25f);
+            w = inUse ? gw : pw;
+            h = inUse ? gh : ph * 0.5f;
         }
+        ADD_SPOT(HOME_FOCUS_RECENTS, 1000 + slot, p);
     }
 #undef ADD_SPOT
     return n;
@@ -31786,6 +32711,20 @@ static QueueRowTone ToneForOutcome(QueueOutcome outcome)
     }
 }
 
+// A speed, to a tenth of a megabyte: a hundredth never holds still long
+// enough to read, and moves everything after it along.
+static void FormatSpeed(unsigned long long bytesPerSec, char *out, size_t outSize)
+{
+    const double mb = (double)bytesPerSec / (1024.0 * 1024.0);
+    if (mb >= 1.0 && mb < 99.95)
+        _snprintf(out, outSize, "%.1f MB", mb);
+    else if (bytesPerSec >= 1024 && mb < 1.0)
+        _snprintf(out, outSize, "%d KB", (int)(bytesPerSec / 1024));
+    else
+        FormatBytes(bytesPerSec, out, outSize);
+    out[outSize - 1] = '\0';
+}
+
 // "12.4 MB of 48.0 MB   1.2 MB/s   3:21 left", or as much of it as is known.
 // Fixed format specifiers and explicit termination throughout: this
 // toolchain's _snprintf doesn't terminate on truncation, and its
@@ -31798,12 +32737,26 @@ static void FormatTransferNumbers(const QueueJobSnapshot &job, char *out, size_t
 
     char done[64] = "", speed[64] = "";
     FormatBytes(job.bytesDone, done, sizeof(done));
-    FormatBytes(job.bytesPerSec, speed, sizeof(speed));
+    FormatSpeed(job.bytesPerSec, speed, sizeof(speed));
 
     if (job.bytesTotal > 0)
     {
         char total[64] = "";
         FormatBytes(job.bytesTotal, total, sizeof(total));
+
+        // The first seconds, and steps that don't say: no speed, or no time
+        // left, rather than none a second and nothing to go.
+        if (job.bytesPerSec == 0 || job.secondsLeft == 0)
+        {
+            char of[140];
+            TrFormat(of, sizeof(of), STR_SIZE_OF_SIZE, done, total);
+            if (job.bytesPerSec == 0)
+                _snprintf(out, outSize, "%s", of);
+            else
+                _snprintf(out, outSize, "%s   %s/s", of, speed);
+            out[outSize - 1] = '\0';
+            return;
+        }
 
         // Hours once there are any: a slow line can leave four of them, and
         // "222:15 left" is a number nobody can place at a glance, where
@@ -31887,6 +32840,9 @@ static void NoteQueueRecent(Shell &shell, const QueueJobSnapshot &job)
     r.id = job.id;
     r.titleId = job.titleId;
     r.coverKey = QueueJobCoverKey(job);
+    // Indie games all share one title ID; the library keys each by its name.
+    const XblaGame *arcade = job.kind == QUEUE_JOB_DLC_PACK ? ArcadeGameByRar(job.title) : NULL;
+    r.libKey = (arcade != NULL && ArcadeSetOf(arcade) == ARCADE_XBLIG) ? IndieGameKey(arcade->name) : job.titleId;
     // DLC and updates say so first, so a game's box art over one doesn't
     // read as the game itself having installed (and survives the tile
     // shortening the name).
@@ -32020,7 +32976,7 @@ static void SnapshotQueue(Shell &shell, const Library &lib)
         // No title ID (homebrew, ports) is no game's: 0 would find the first
         // library game without one.
         shell.queueRecentRows[i].libraryIndex =
-            shell.queueRecents[i].titleId != 0 ? LibraryIndexForTitle(lib, shell.queueRecents[i].titleId) : -1;
+            shell.queueRecents[i].libKey != 0 ? LibraryIndexForTitle(lib, shell.queueRecents[i].libKey) : -1;
     }
 
     // Focus can't stay where there's nothing: on an empty row it goes back
@@ -32054,8 +33010,10 @@ static void SnapshotQueue(Shell &shell, const Library &lib)
         // An arcade or indie game is a pack too - its RAR - but reads as the
         // game; a DLC pack's file name is tidied as Find more online does.
         static char tidy[MAX_QUEUE_ROWS][MAX_PATH];
+        row.slim = job.state != QUEUE_ACTIVE;
         row.coverKey = QueueJobCoverKey(job);
-        if (job.kind == QUEUE_JOB_DLC_PACK && ArcadeGameByRar(job.title) != NULL)
+        if ((job.kind == QUEUE_JOB_DLC_PACK && ArcadeGameByRar(job.title) != NULL) ||
+            job.kind == QUEUE_JOB_LOCAL_TRANSFER)
         {
             row.title = job.gameName;
             row.gameName = NULL;
@@ -32107,7 +33065,7 @@ static void SnapshotQueue(Shell &shell, const Library &lib)
             const char *phase = job.phase[0] != '\0' ? job.phase : Tr(STR_STARTING);
             // What it's doing and how far into that - the bar's segments
             // already show which step it's on, so no "Step 2 of 2".
-            if (job.stepCount > 1 && job.stepFraction >= 0.0f)
+            if (job.stepCount > 1 && job.stepFraction >= 0.0f && !job.downloadedAhead)
                 TrFormat(status, statusSize, STR_PHASE_PCT, phase,
                          TrNum((int)((job.stepFraction > 1.0f ? 1.0f : job.stepFraction) * 100.0f)));
             else
@@ -32127,10 +33085,12 @@ static void SnapshotQueue(Shell &shell, const Library &lib)
             // the percentage (kGameStepShares, kPackStepShares), so the two
             // agree.
             static const float kGameWidths[3] = { 0.05f, 0.55f, 0.40f };
+            static const float kStreamedWidths[3] = { 0.05f, 0.87f, 0.08f }; // kStreamedStepShares
             static const float kPackWidths[2] = { 0.10f, 0.90f };
-            const float *widths = (job.kind == QUEUE_JOB_GAME_INSTALL && row.stepCount == 3) ? kGameWidths
-                                  : (row.stepCount == 2)                                  ? kPackWidths
-                                                                                          : NULL;
+            const float *widths = (job.kind == QUEUE_JOB_GAME_INSTALL && row.stepCount == 3)
+                                      ? (job.installsAsItComes ? kStreamedWidths : kGameWidths)
+                                  : (row.stepCount == 2) ? kPackWidths
+                                                         : NULL;
             for (int s = 0; s < row.stepCount; ++s)
                 row.stepWidths[s] = widths != NULL ? widths[s] : 1.0f / row.stepCount;
         }
@@ -32174,7 +33134,7 @@ static void PollUpdateCheck(Shell &shell)
         firstAnswer = false;
     if (state == UPDATE_AVAILABLE && atStart && UpdateChecksOn() && AutoUpdateOn() && UpdateInstallable(info))
     {
-        if (!AnythingQueued())
+        if (!QueueBusy())
         {
             announced = true;
             dprintf("[update] %s found at start: installing it by itself\n", info.version);
@@ -32344,6 +33304,15 @@ static void HandleFinishedDownloads(Shell &shell, bool &haveAuth)
         if (job.kind == QUEUE_JOB_HOMEBREW && job.outcome == QUEUE_OUTCOME_INSTALLED)
             shell.rescanShelves = true;
 
+        // A game sent from the PC helper's local page: refresh the library
+        // and extracted folder games.
+        if (job.kind == QUEUE_JOB_LOCAL_TRANSFER && job.outcome == QUEUE_OUTCOME_INSTALLED)
+        {
+            shell.filesStale = true;
+            shell.rescanLibrary = true;
+            EnsureFolderGamesScanned();
+        }
+
         if (!job.notify)
             continue;
 
@@ -32354,7 +33323,7 @@ static void HandleFinishedDownloads(Shell &shell, bool &haveAuth)
         // The pack's filename says which download this was - an arcade
         // game's name, for one of those; the detail is in the Queue page for
         // anyone who wants it.
-        const char *what = arcadeGame ? job.gameName : job.title;
+        const char *what = (arcadeGame || job.kind == QUEUE_JOB_LOCAL_TRANSFER) ? job.gameName : job.title;
         char message[192];
         if (job.outcome == QUEUE_OUTCOME_INSTALLED || job.outcome == QUEUE_OUTCOME_ALREADY_INSTALLED)
             _snprintf(message, sizeof(message), "%s", what);
@@ -33278,18 +34247,34 @@ static bool TypeFileName(StringId title, const char *current, char *out, size_t 
 static void QueueFilesJobs(Shell &shell, FileJobKind kind, const int *targets, int count, const char *destFolder)
 {
     const int pane = shell.filesPane;
-    int added = 0;
+    int added = 0, firstId = 0;
     for (int t = 0; t < count; ++t)
     {
         char source[MAX_TEXT_LENGTH];
+        int id = 0;
         if (FolderChild(shell.filesPath[pane], g_files[pane].entries[targets[t]].name, source, sizeof(source)) &&
-            EnqueueFileJob(kind, source, destFolder))
-            added++;
+            EnqueueFileJob(kind, source, destFolder, &id))
+        {
+            if (added++ == 0)
+                firstId = id;
+        }
     }
     ClearFilesMarks(pane);
     char what[96];
     FilesTargetsName(pane, targets, added > 0 ? added : count, what, sizeof(what));
-    if (added == count)
+    if (added == count && kind != FILE_JOB_DELETE)
+    {
+        // A copy or move can take minutes with nothing to see here (#185):
+        // the Queue has its bar, so offer to go there, as the Store does -
+        // on this copy's card, below any downloads (the next refresh finds
+        // it by id; a finished copy stays listed).
+        if (AskViewQueue(what, 0))
+        {
+            OpenQueueCards(shell);
+            shell.queueSelectedId = firstId;
+        }
+    }
+    else if (added == count)
         ShowShellToast(Tr(STR_ADDED_TO_THE_QUEUE), what, UI_TOAST_SUCCESS);
     else if (added > 0)
     {
@@ -34282,19 +35267,14 @@ static DWORD WINAPI StartupLoadEntry(LPVOID param)
 // paths.
 static bool SameLibrary(const Library &a, const Library &b, int folderCount)
 {
-    if (a.count != b.count || memcmp(a.folderFound, b.folderFound, folderCount * sizeof(int)) != 0)
+    if (a.rawCount != b.rawCount || memcmp(a.folderFound, b.folderFound, folderCount * sizeof(int)) != 0)
         return false;
-    for (int i = 0; i < a.count; ++i)
+    for (int i = 0; i < a.rawCount; ++i)
     {
-        const InstalledGame &x = a.games[i], &y = b.games[i];
+        const InstalledGame &x = a.rawGames[i], &y = b.rawGames[i];
         if (x.titleId != y.titleId || x.contentType != y.contentType || x.folder != y.folder ||
-            strcmp(x.packagePath, y.packagePath) != 0 || strcmp(x.displayName, y.displayName) != 0 ||
-            x.otherDiscCount != y.otherDiscCount)
+            strcmp(x.packagePath, y.packagePath) != 0 || strcmp(x.displayName, y.displayName) != 0)
             return false;
-        for (int d = 0; d < x.otherDiscCount; ++d)
-            if (x.otherDiscs[d].number != y.otherDiscs[d].number ||
-                strcmp(x.otherDiscs[d].path, y.otherDiscs[d].path) != 0)
-                return false;
     }
     return true;
 }
@@ -34311,8 +35291,7 @@ static void AdoptLibrary(Shell &shell, Library &lib, Library &fresh, const char 
     if (lib.folders.count == fresh.folders.count && SameLibrary(lib, fresh, fresh.folders.count))
     {
         dprintf("[library cache] the drive agrees with it\n");
-        FreeInstalledGames(fresh.games, fresh.count);
-        fresh.count = 0;
+        EmptyLibrary(fresh);
         return;
     }
 
@@ -34323,14 +35302,19 @@ static void AdoptLibrary(Shell &shell, Library &lib, Library &fresh, const char 
     const unsigned long selectedTitle = (was >= 0 && was < lib.count) ? lib.games[was].titleId : 0;
 
     ReleaseGameListIcons();
-    FreeInstalledGames(lib.games, lib.count);
-    InstalledGame *spare = lib.games;
+    EmptyLibrary(lib);
+    InstalledGame *spare = lib.rawGames;
     lib.games = fresh.games;
     lib.count = fresh.count;
+    lib.grouped = fresh.grouped;
+    lib.rawGames = fresh.rawGames;
+    lib.rawCount = fresh.rawCount;
     memcpy(lib.folderFound, fresh.folderFound, sizeof(lib.folderFound));
     memcpy(&lib.folders, &fresh.folders, sizeof(lib.folders));
-    fresh.games = spare;
+    fresh.games = NULL;
     fresh.count = 0;
+    fresh.rawGames = spare;
+    fresh.rawCount = 0;
 
     if (selectedTitle != 0)
     {
@@ -34354,13 +35338,20 @@ static void AdoptLibrary(Shell &shell, Library &lib, Library &fresh, const char 
     shell.stale = true;
 }
 
+// Group multi-disc games turned on or off while fresh was being read: its
+// list made as the one on screen is, before the two are compared.
+static void MatchGrouping(const Library &lib, Library &fresh)
+{
+    if (fresh.grouped != lib.grouped)
+        RebuildLibraryView(fresh, lib.grouped);
+}
+
 static void TakeFreshLibrary(Shell &shell, Library &lib, Library &fresh, const char *gamesPath)
 {
-    if (g_libraryGeneration != 0)
+    if (g_libraryReads != 0)
     {
         dprintf("[library cache] the library was read again meanwhile; the startup read is dropped\n");
-        FreeInstalledGames(fresh.games, fresh.count);
-        fresh.count = 0;
+        EmptyLibrary(fresh);
         return;
     }
     AdoptLibrary(shell, lib, fresh, gamesPath);
@@ -34498,7 +35489,7 @@ struct LibraryRescan
     HANDLE thread;
     bool running;
     bool again;     // asked for again while one was going
-    int generation; // what g_libraryGeneration was when it started
+    int reads;      // what g_libraryReads was when it started
     bool announce;  // a toast when it's done: asked for in Settings, or asked again by it while one was going
     bool library;   // what this read reads: the library's folders,
     bool shelves;   // the Apps, Homebrew and Emulators pages' folders, or both
@@ -34552,15 +35543,14 @@ static bool StartLibraryRescan(const char *gamesPath, bool library = true, bool 
     g_rescan.library = library;
     g_rescan.shelves = shelves;
 
-    if (g_rescan.fresh.games == NULL)
-        g_rescan.fresh.games = (InstalledGame *)malloc(sizeof(InstalledGame) * MAX_INSTALLED_GAMES);
-    if (g_rescan.fresh.games == NULL)
+    if (g_rescan.fresh.rawGames == NULL)
+        g_rescan.fresh.rawGames = (InstalledGame *)malloc(sizeof(InstalledGame) * MAX_INSTALLED_GAMES);
+    if (g_rescan.fresh.rawGames == NULL)
         return false;
-    g_rescan.fresh.count = 0;
 
     memcpy(&g_rescan.folders, &g_libraryFolders, sizeof(g_rescan.folders));
 
-    g_rescan.generation = g_libraryGeneration;
+    g_rescan.reads = g_libraryReads;
     InterlockedExchange(&g_rescan.done, 0);
     g_rescan.thread = CreateThread(NULL, 0, LibraryRescanEntry, &g_rescan, 0, NULL);
     // With the startup loader: reading packages, clear of the UI's core 0.
@@ -34573,6 +35563,7 @@ static bool StartLibraryRescan(const char *gamesPath, bool library = true, bool 
     }
 
     g_rescan.running = true;
+    SetConsoleStatusRescanning(true);
     SetShellBusy(Tr(STR_REFRESHING_LIBRARY));
     return true;
 }
@@ -34650,6 +35641,7 @@ static void PollLibraryRescan(Shell &shell, Library &lib, const char *gamesPath)
     CloseHandle(g_rescan.thread);
     g_rescan.thread = NULL;
     g_rescan.running = false;
+    SetConsoleStatusRescanning(false);
 
     if (g_rescan.shelves)
     {
@@ -34668,21 +35660,22 @@ static void PollLibraryRescan(Shell &shell, Library &lib, const char *gamesPath)
     {
         // Only the pages were read.
     }
-    else if (g_libraryGeneration != g_rescan.generation)
+    else if (g_libraryReads != g_rescan.reads)
     {
         // Settings changed the folders and read the drive itself while this
         // was going: what came back is for the folders as they were.
         dprintf("[library] the folders changed while the drive was being read; that read is dropped\n");
-        FreeInstalledGames(g_rescan.fresh.games, g_rescan.fresh.count);
-        g_rescan.fresh.count = 0;
+        EmptyLibrary(g_rescan.fresh);
     }
     else
     {
+        MatchGrouping(lib, g_rescan.fresh);
         // Said only for the last of a run of reads: the one after it is
         // newer, and would say it again.
         if (g_rescan.announce && !(g_rescan.again && g_rescan.againLibrary))
             AnnounceScan(lib, g_rescan.fresh, true);
         g_libraryGeneration++;
+        g_libraryReads++;
         AdoptLibrary(shell, lib, g_rescan.fresh, gamesPath);
         shell.stale = true;
     }
@@ -37309,6 +38302,7 @@ int main()
     const bool justTurnedOn = ConsoleJustTurnedOn();
 
     const bool firstStart = WriteNewUserDefaults();
+    SwitchProfileLook(false); // profiles already signed in when returning from a game
     g_coversHeld = SetupHoldsCovers(firstStart);
 
     // The network stack, kept up for the session, and the network as the app
@@ -37403,11 +38397,11 @@ int main()
     ClearAvatarEditorReturn();
     // The Guide plugin, for Omni360 Home in the Guide, or only to count the
     // time played.
+    bool sayPowerOff = false; // over the first page drawn, below
     if (GuideHomeOn())
-        LoadGuidePlugin();
+        sayPowerOff = LoadGuidePlugin() == GUIDE_PLUGIN_ALREADY && GuidePluginNeedsPowerOff(CURRENT_VERSION);
     else if (PlayTimeOn())
         LoadGuidePlugin(false);
-
 
     // From here on the screen belongs to the UI rather than the debug console.
     // The dprintf calls stay - they're the log, and the log is still how
@@ -37420,9 +38414,12 @@ int main()
     lib.folders.count = 0;
     memset(lib.folderFound, 0, sizeof(lib.folderFound));
     lib.cacheDirty = false;
-    lib.games = (InstalledGame *)malloc(sizeof(InstalledGame) * MAX_INSTALLED_GAMES);
+    lib.games = NULL;
+    lib.grouped = true;
+    lib.rawGames = (InstalledGame *)malloc(sizeof(InstalledGame) * MAX_INSTALLED_GAMES);
+    lib.rawCount = 0;
 
-    if (lib.games == NULL)
+    if (lib.rawGames == NULL)
     {
         dprintf("ERROR: out of memory for the game list\n");
         ShutdownGameListUI();
@@ -37454,6 +38451,7 @@ int main()
     // Listens for the PC helper on the LAN, which Store downloads use once paired.
     ApplyPcHelperSettings();
     StartPcHelperListener();
+    StartConsoleStatus();
 
     // The file manager's copies, moves and deletes, one at a time.
     if (!StartupLogWorker(StartFileJobs(), "file manager"))
@@ -37491,31 +38489,33 @@ int main()
         LibraryFoldersKey(g_libraryFolders, folders, sizeof(folders));
         const double start = ImageTimerMs();
         const int cached =
-            LoadLibraryCache(folders, lib.games, MAX_INSTALLED_GAMES, lib.folderFound, g_libraryFolders.count);
+            LoadLibraryCache(folders, lib.rawGames, MAX_INSTALLED_GAMES, lib.folderFound, g_libraryFolders.count);
         if (cached >= 0)
             memcpy(&lib.folders, &g_libraryFolders, sizeof(lib.folders));
         if (cached >= 0 && !AutoScanOn())
         {
             // Started from as it is; Settings' Scan now reads the drive.
-            lib.count = cached;
+            lib.rawCount = cached;
+            RebuildLibraryView(lib, g_libraryFolders.groupDiscs);
             keepCache = true;
-            StartupLog(STARTUP_LOG_OK, "Library: %d games, kept from last time", cached);
+            StartupLog(STARTUP_LOG_OK, "Library: %d games, kept from last time", lib.count);
             dprintf("[library cache] %d games, read in %.1f ms - AutoScan is off, not reading the drive\n", cached,
                     ImageTimerMs() - start);
         }
         else if (cached >= 0)
         {
-            fresh.games = (InstalledGame *)malloc(sizeof(InstalledGame) * MAX_INSTALLED_GAMES);
-            if (fresh.games == NULL)
+            fresh.rawGames = (InstalledGame *)malloc(sizeof(InstalledGame) * MAX_INSTALLED_GAMES);
+            if (fresh.rawGames == NULL)
             {
                 // Read the drive behind the loading screen, as with no cache.
-                FreeInstalledGames(lib.games, cached);
+                FreeInstalledGames(lib.rawGames, cached);
             }
             else
             {
-                lib.count = cached;
+                lib.rawCount = cached;
+                RebuildLibraryView(lib, g_libraryFolders.groupDiscs);
                 dprintf("[library cache] %d games, read in %.1f ms\n", cached, ImageTimerMs() - start);
-                StartupLog(STARTUP_LOG_OK, "Library: %d games, kept from last time", cached);
+                StartupLog(STARTUP_LOG_OK, "Library: %d games, kept from last time", lib.count);
             }
         }
     }
@@ -37528,7 +38528,7 @@ int main()
     }
     static StartupLoad load;
     load.lib = &lib;
-    load.fresh = fresh.games != NULL ? &fresh : NULL;
+    load.fresh = fresh.rawGames != NULL ? &fresh : NULL;
     load.keepCache = keepCache;
     load.gamesPath = gamesPath;
     memcpy(&load.folders, &g_libraryFolders, sizeof(load.folders));
@@ -37613,7 +38613,12 @@ int main()
             RestoreGameInstalls(keptAuth);
             // Games queued on the PC helper's page: once it's paired and
             // running, queue the ones not installed yet, by themselves.
-            StartPcQueueSync(keptAuth);
+            StartPcQueueSync(keptAuth, QueuePcArcadeGame);
+            {
+                char og[MAX_TEXT_LENGTH];
+                OgInstallFolder(gamesPath, og, sizeof(og));
+                StartLocalTransfer(gamesPath, og, g_contentBase);
+            }
             RestoreDiscRecords();
         }
         else if (step == 4)
@@ -37669,7 +38674,8 @@ int main()
             // Who's playing today? A profile picked there is signed in
             // locally, and the online sign-in below follows it, as it does
             // a profile signed in from Settings. Skipped, nothing follows.
-            asked = !AskWhosPlaying();
+            AskWhosPlaying(false);
+            asked = !AnyoneSignedIn();
         }
         // Insignia/stealth (#29): a local sign-in is not a Live one, so where
         // Omni360 used to stop there, show the console's online sign-in once.
@@ -37689,6 +38695,8 @@ int main()
             }
         }
     }
+
+    SwitchProfileLook(true); // normal auto sign-in or Who's playing
 
     // What finished in an earlier run, in one line - after the startup
     // screen rather than during it, and one line rather than one a job,
@@ -37758,6 +38766,7 @@ int main()
     shell.queueRecentFocus = 0;
     shell.queueRecentScroll = 0;
     shell.queueOnRecents = false;
+    shell.queueRecentsHidden = false;
     shell.homebrewScroll = 0.0f;
     shell.stale = true;
 
@@ -37794,10 +38803,26 @@ int main()
     double lastParts[PART_COUNT];
     double lastStart = 0.0, lastEnd = 0.0;
     int lastPage = 0;
+    DWORD shellDrawnAt = 0; // when the first page was drawn
+    DWORD profileLookChecked = GetTickCount() - 250;
 
     for (;;)
     {
         const double partStart = ImageTimerMs();
+        // Also catches Guide sign-in/out and an account replaced in the same
+        // controller slot. Poll even on pages that don't draw the profile card.
+        const DWORD now = GetTickCount();
+        if (now - profileLookChecked >= 250)
+        {
+            profileLookChecked = now;
+            if (SwitchProfileLook(true))
+            {
+                shell.stale = true;
+                shell.homeFocus = HOME_FOCUS_RECENTS;
+                shell.homeSelected = 0;
+                ResyncUiInput();
+            }
+        }
 
         // Night mode paces itself at Sleep(100) deliberately, so every pass
         // of it is a slow frame by this threshold. A night of downloads
@@ -37916,8 +38941,11 @@ int main()
         {
             // Only when it found something different: a toast every start
             // saying nothing changed would be noise.
-            if (g_libraryGeneration == 0)
+            if (g_libraryReads == 0)
+            {
+                MatchGrouping(lib, fresh);
                 AnnounceScan(lib, fresh, false);
+            }
             TakeFreshLibrary(shell, lib, fresh, gamesPath);
             load.fresh = NULL;
         }
@@ -37930,6 +38958,15 @@ int main()
             RequestLibraryCovers(lib);
             shell.settingsStale = true; // their folders' counts
 
+        }
+
+        // Before night mode, which skips the rest of the loop.
+        const FtpRequest ftpRequest = TakeFtpRequest(g_ftpExecPath, sizeof(g_ftpExecPath));
+        if (ftpRequest != FTP_REQUEST_NONE)
+        {
+            dprintf("Exiting: asked to over FTP\n");
+            g_exitAction = ftpRequest == FTP_REQUEST_REBOOT ? EXIT_RESTART : EXIT_TO_FTP_FILE;
+            break;
         }
 
         // Night mode. The shell is skipped entirely: the screen is black but
@@ -38051,6 +39088,17 @@ int main()
 
         bool acted = false; // something ran that took over the screen
         bool exitRequested = false;
+        // The Guide's plugin is still the version before the update's. Said
+        // once, when the first page has faded in to say it over.
+        if (sayPowerOff && shellDrawnAt != 0 && GetTickCount() - shellDrawnAt > 1500)
+        {
+            sayPowerOff = false;
+            GuidePluginPowerOffSaid(CURRENT_VERSION);
+            ShowAlertUI(Tr(STR_GUIDE_OLD), Tr(STR_GUIDE_OLD_DETAIL), NULL, NULL, NULL);
+            ResyncUiInput();
+            shell.stale = true;
+            continue;
+        }
         const unsigned long focusBefore = (pressed != 0 || input.nav != 0) ? FocusSignature(shell) : 0;
         const int pageBefore = shell.page; // a move onto another page plays page.wav
 
@@ -38378,12 +39426,40 @@ int main()
                 }
                 else if (pressed & XINPUT_GAMEPAD_A)
                 {
-                    // The Guide's own sign-in: pick a profile, switch, or sign
-                    // out. The widget follows within a second (SignedInGamertag).
-                    const DWORD r = XShowSigninUI(1, XSSUI_FLAGS_ALLOW_SIGNOUT);
-                    if (r != ERROR_SUCCESS)
-                        dprintf("[profile] sign-in UI: %08lX\n", (unsigned long)r);
+                    // A small menu, in the Exit menu's card: Switch profile
+                    // (Sign in when nobody is) opens Who's playing, and Xbox
+                    // Dashboard leaves by the Exit menu's path. The widget
+                    // follows within a second (SignedInGamertag).
+                    const bool signedIn = AnyoneSignedIn();
+                    const char *heading = Tr(STR_CONTENT_PROFILE);
+                    const char *rows[2] = { Tr(signedIn ? STR_SWITCH_PROFILE : STR_SIGN_IN),
+                                            Tr(STR_EXIT_XBOX_DASHBOARD) };
+                    int icons[2] = { UI_ICON_NONE, UI_ICON_HOME };
+                    const int pending = PendingDownloadCount() + PendingDiscJobCount() +
+                                       PendingGameJobCount() + PendingFileJobCount();
+                    const int pick = ShowAlertListExUI(heading, NULL, rows, NULL, 2, 0, icons, NULL, false,
+                                                      pending > 0 ? Tr(STR_LEAVING_STOPS_THEM_FILES_THAT) : NULL);
                     acted = true;
+                    if (pick == 1)
+                    {
+                        g_exitAction = EXIT_TO_XBOX_DASHBOARD;
+                        exitRequested = true;
+                        acted = false;
+                    }
+                    else if (pick == 0)
+                    {
+                        const unsigned long long chosen = AskWhosPlaying(true);
+                        // 0: backed out, or the console's screen from Add new
+                        // already signed someone in. Otherwise switch to it;
+                        // refused -> the console's own screen, as before.
+                        if (chosen != INVALID_XUID && !SwitchToProfile(chosen))
+                        {
+                            dprintf("[profile] switch to %016llX refused - the console's sign-in screen\n", chosen);
+                            const DWORD r = XShowSigninUI(1, XSSUI_FLAGS_ALLOW_SIGNOUT);
+                            if (r != ERROR_SUCCESS)
+                                dprintf("[profile] sign-in UI: %08lX\n", (unsigned long)r);
+                        }
+                    }
                 }
                 else if ((pressed & (XINPUT_GAMEPAD_Y | XINPUT_GAMEPAD_X)) && g_profileUser >= 0)
                 {
@@ -38634,7 +39710,7 @@ int main()
             else if (input.nav == XINPUT_GAMEPAD_DPAD_DOWN)
             {
                 const ShellPage next = NextShownPage(SidebarPage(shell), 1);
-                if (next == SidebarPage(shell) && shell.storage.used >= 0.0f)
+                if (next == SidebarPage(shell) && shell.storage.used >= 0.0f && SidebarStorageFits())
                     shell.sidebarOnStorage = true; // past the last page, the storage ring
                 else
                     ShowSidebarPage(shell, next);
@@ -38864,6 +39940,16 @@ int main()
             else if ((pressed & XINPUT_GAMEPAD_A) && count > 0)
             {
                 PlayApp(shelf.items[shelf.selected]);
+                acted = true;
+            }
+            else if ((pressed & XINPUT_GAMEPAD_X) && count > 0)
+            {
+                // Its page, as X opens a game's; Y there is Options, as here.
+                if (OpenShelfItemPage(shell, shelf, kind) == ITEM_PAGE_OPTIONS)
+                {
+                    ShelfItemOptions(shelf);
+                    TakeOpenInFiles(shell, lib, gamesPath);
+                }
                 acted = true;
             }
             else if ((pressed & XINPUT_GAMEPAD_Y) && count > 0)
@@ -39172,7 +40258,10 @@ int main()
                 else if (row == HOMEBREW_ROW_FEATURED)
                     ShowFeaturedHomebrew(shell, STORE_FEATURED_MAX + place);
                 else
-                    ShowHomebrewItem(shell, HomebrewItemAt(row, place));
+                {
+                    const int index = HomebrewItemAt(row, place);
+                    ShowHomebrewItem(shell, index, g_homebrewInstalled[index], false);
+                }
                 RefreshHomebrewPage(); // its folder may be new
                 acted = true;
             }
@@ -39401,7 +40490,7 @@ int main()
                 const int was = shell.queueSelected;
                 StepSelection(input.nav, shell.queueCount, shell.queueSelected);
                 if (input.nav == XINPUT_GAMEPAD_DPAD_UP && shell.queueSelected == was &&
-                    shell.queueRecentCount > 0)
+                    shell.queueRecentCount > 0 && !shell.queueRecentsHidden)
                     shell.queueOnRecents = true;
                 if (shell.queueCount > 0)
                     shell.queueSelectedId = shell.queueJobs[shell.queueSelected].id;
@@ -39432,6 +40521,18 @@ int main()
             else if (input.nav == XINPUT_GAMEPAD_DPAD_LEFT && !shell.queueOnRecents)
             {
                 FocusSidebar(shell);
+            }
+            else if ((pressed & XINPUT_GAMEPAD_A) && shell.queueOnRecents && shell.queueRecentCount > 0)
+            {
+                // What just installed, started from here as from Home's
+                // recents. DLC and updates start their game; homebrew, with
+                // no library entry, has no A.
+                const int game = shell.queueRecentRows[shell.queueRecentFocus].libraryIndex;
+                if (game >= 0 && game < lib.count)
+                {
+                    PlayLibraryGame(lib.games[game]);
+                    acted = true; // it said why if it's still here
+                }
             }
             else if ((pressed & XINPUT_GAMEPAD_X) && shell.queueOnRecents && shell.queueRecentCount > 0)
             {
@@ -39503,6 +40604,14 @@ int main()
                                       Tr(STR_THE_GAME_WONT_BE_INSTALLED_2),
                                       Tr(STR_STOP)))
                         CancelDiscJob(job.id);
+                    acted = true;
+                }
+                else if (job.kind == QUEUE_JOB_LOCAL_TRANSFER)
+                {
+                    if (ShowConfirmUI(Tr(STR_STOP_INSTALLING), job.gameName,
+                                      Tr(STR_THE_GAME_WONT_BE_INSTALLED_2),
+                                      Tr(STR_STOP)))
+                        CancelQueueJob(job.id);
                     acted = true;
                 }
                 else
@@ -39879,8 +40988,7 @@ int main()
             }
             else if (shell.homeFocus == HOME_FOCUS_PROFILE)
             {
-                hintCount = AddHint(hints, hintCount, UI_BUTTON_A,
-                                    TrW(view.gamertag != NULL ? STR_SWITCH_PROFILE : STR_SIGN_IN));
+                hintCount = AddHint(hints, hintCount, UI_BUTTON_A, TrW(STR_OPEN));
                 if (view.gamertag != NULL)
                 {
                     hintCount = AddHint(hints, hintCount, UI_BUTTON_Y, TrW(STR_PICTURE_CHANGE));
@@ -40080,6 +41188,8 @@ int main()
             {
                 if (view.count > 0)
                     hintCount = AddHint(hints, hintCount, UI_BUTTON_A, TrW(STR_START));
+                if (view.count > 0)
+                    hintCount = AddHint(hints, hintCount, UI_BUTTON_X, TrW(STR_VIEW_GAME), TrW(STR_VIEW));
                 if (view.count > 0)
                     hintCount = AddHint(hints, hintCount, UI_BUTTON_Y, TrW(STR_OPTIONS));
                 hintCount = AddHint(hints, hintCount, UI_BUTTON_B, shell.sidebarFocused ? TrW(STR_NAV_HOME) : TrW(STR_BUTTON_BACK));
@@ -40284,6 +41394,10 @@ int main()
                 {
                     if (shell.queueOnRecents)
                     {
+                        const int game = shell.queueRecentRows[shell.queueRecentFocus].libraryIndex;
+                        // Said: nothing on a tile says it plays.
+                        if (game >= 0 && game < lib.count)
+                            hintCount = AddHint(hints, hintCount, UI_BUTTON_A_SHOWN, TrW(STR_PLAY), NULL);
                         hintCount = AddHint(hints, hintCount, UI_BUTTON_X, TrW(STR_CLEAR_FROM_LIST), TrW(STR_CLEAR));
                     }
                     else
@@ -40323,6 +41437,7 @@ int main()
                 view.recentFocus = shell.queueRecentFocus;
                 view.recentScroll = shell.queueRecentScroll;
                 view.recentFocused = shell.queueOnRecents && !shell.sidebarFocused;
+                view.recentHidden = false;
 
                 char notice[NOTICE_MAX];
                 GetServiceNotice(notice, sizeof(notice));
@@ -40352,6 +41467,11 @@ int main()
                 shell.queueScroll = view.scroll;
                 shell.queueRecentFocus = view.recentFocus;
                 shell.queueRecentScroll = view.recentScroll;
+                // Hidden under the focus (a card came in): the focus goes
+                // down to the cards, which are what's showing.
+                shell.queueRecentsHidden = view.recentHidden;
+                if (view.recentHidden && shell.queueOnRecents && shell.queueCount > 0)
+                    shell.queueOnRecents = false;
             }
             break;
 
@@ -40502,11 +41622,10 @@ int main()
             break;
         }
 
-        static bool firstFrameLogged = false;
-        if (!firstFrameLogged)
+        if (shellDrawnAt == 0)
         {
             StartupStep("first library frame");
-            firstFrameLogged = true;
+            shellDrawnAt = GetTickCount();
         }
 
         // Which part of a slow frame took the time, for the next frame to
@@ -40571,6 +41690,8 @@ int main()
         RestartConsole();
     else if (g_exitAction == EXIT_TURN_OFF)
         PowerOffConsole();
+    else if (g_exitAction == EXIT_TO_FTP_FILE)
+        LaunchApp(g_ftpExecPath);
 
     // The stock dashboard by its path, past DashLaunch's default - as a game
     // is started, with the UI still up. Doesn't return when it works; if

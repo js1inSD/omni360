@@ -1898,6 +1898,9 @@ static void ResolveTheme(int theme, int accent);
 #define COL_ERROR          0xFFFF6B61
 #define COL_AMBER          0xFFF0BE12 // the Y button's colour, for the keys notice
 #define COL_PILL           0xB8000000 // the disc's labels over artwork
+#define COL_PILL_PC        0xF0C8741E // PC REQUIRED, amber: a port you make on a PC
+#define COL_PILL_NONE      0xE0505050 // NO RELEASE, grey: a port with nothing to install yet
+#define COL_PILL_COPY      0xF02F6FC4 // UNOFFICIAL, blue: no release, but a copy someone else built
 #define COL_SHADOW         (g_theme.shadow)
 #define COL_ON_IMAGE       0xFFFFFFFF // text over artwork or a dark scrim: white on any theme
 #define COL_ON_IMAGE2      0xFFC4C4C4 // and its secondary text
@@ -4363,6 +4366,10 @@ static const StringId kShellPageNames[SHELL_PAGE_COUNT] =
 {
     STR_NAV_HOME,
     STR_NAV_GAMES,
+    STR_FILTER_XBOX_360,
+    STR_FILTER_ORIGINAL_XBOX,
+    STR_FILTER_ARCADE,
+    STR_FILTER_INDIE_GAMES,
     STR_NAV_COLLECTIONS,
     STR_NAV_APPS,
     STR_NAV_HOMEBREW,
@@ -4391,32 +4398,95 @@ static bool NavShown(int page)
     return !g_sidebar.hidden[page];
 }
 
+// One of the kinds under Games: a smaller row, without an icon, its name
+// lined up with the pages' names so it reads as part of Games.
+// Where the sidebar's first page starts: level with the page's heading. The
+// app's name stood above the pages here until the Games + Apps group had
+// Home and its nav row to belong to; it went to give the pages its room.
+static float SidebarTopY()
+{
+    return g_M.headerY;
+}
+
+static bool IsKindPage(int page)
+{
+    return page >= SHELL_PAGE_GAMES_360 && page <= SHELL_PAGE_GAMES_INDIE;
+}
+
+static float KindItemHeight()
+{
+    return RS(36.0f);
+}
+
+static float NavPlateHeight(int page)
+{
+    return IsKindPage(page) ? KindItemHeight() : NavItemHeight();
+}
+
 // Where each shown page's button starts, the hidden ones taking no room. The
 // divider sits in the gap before Queue, splitting the things you browse from
 // the things you manage. With every page shown they sit a little closer, so
 // the last stays clear of the storage ring on a 480p screen.
+//
+// The kinds under Games take a smaller step. With every page and kind shown
+// the sidebar reaches the bottom of a 720p screen, and the storage ring gives
+// way rather than squeezing them (see SidebarStorageFits).
 static float NavItemY(int page)
 {
-    int shown = 0, before = 0;
+    int shown = 0, kinds = 0;
     for (int p = 0; p < SHELL_PAGE_COUNT; ++p)
     {
         if (!NavShown(p))
             continue;
-        if (p < page)
-            before++;
-        shown++;
+        if (IsKindPage(p))
+            kinds++;
+        else
+            shown++;
     }
-    float y = g_M.listY + before * S(shown > 6 ? 58.0f : 62.0f);
+    const float step = S(shown > 6 || kinds > 0 ? 58.0f : 62.0f);
+    const float kindStep = S(42.0f);
+    float y = SidebarTopY();
+    int last = -1; // the shown page before, as the loop goes
+    for (int p = 0; p <= page && p < SHELL_PAGE_COUNT; ++p)
+    {
+        if (!NavShown(p) && p != page)
+            continue;
+        if (last >= 0)
+        {
+            y += IsKindPage(last) ? kindStep : step;
+            // Where the kinds start under Games and where they end, a gap
+            // of their own, wide enough for the focus ring (6 outside a
+            // plate) to clear the row beside it.
+            if (IsKindPage(last) != IsKindPage(p))
+                y += S(12.0f);
+        }
+        last = p;
+    }
     if (page >= SHELL_PAGE_QUEUE)
         y += S(26.0f); // the divider's gap
     return y;
+}
+
+// The bottom of the last page listed.
+static float NavPagesBottom()
+{
+    float bottom = 0.0f;
+    for (int page = 0; page < SHELL_PAGE_COUNT; ++page)
+    {
+        if (!NavShown(page))
+            continue;
+        const float b = NavItemY(page) + NavPlateHeight(page);
+        if (b > bottom)
+            bottom = b;
+    }
+    return bottom;
 }
 
 // A section's, when the sidebar lists a page's sections: spaced as the pages
 // are when there are few of them.
 static float SectionItemY(int section)
 {
-    return g_M.listY + section * S(62.0f);
+    return SidebarTopY() + section * S(62.0f);
 }
 
 static float NavRight()
@@ -4441,6 +4511,7 @@ static bool NavCountFor(int page, NavCount *out)
     if (page == SHELL_PAGE_HOMEBREW) count = g_sidebar.homebrewCount;
     if (page == SHELL_PAGE_EMULATORS) count = g_sidebar.emulatorsCount;
     if (page == SHELL_PAGE_PORTS) count = g_sidebar.portsCount;
+    if (IsKindPage(page)) count = g_sidebar.kindCounts[page - SHELL_PAGE_GAMES_360];
     if (page == SHELL_PAGE_QUEUE) count = g_sidebar.queueCount;
     if (count <= 0)
         return false;
@@ -4486,44 +4557,6 @@ static bool IsBetaBuild()
     return strstr(CURRENT_VERSION, "-beta") != NULL;
 }
 
-// The BETA badge after the app's name: a green pill raised like a
-// superscript, its middle level with the top of "360" - the startup screen's
-// pill, shaped the same (twice its label's capitals tall), but with the label
-// kept at the smallest size the UI uses anywhere, so it can still be read.
-struct BetaBadge
-{
-    float x, centerY, w, h;
-};
-
-#define BETA_LABEL_SIZE 0.56f
-
-static BetaBadge LayOutBetaBadge()
-{
-    // Measured once a face and text size: the sidebar draws this every frame.
-    static float nameEm = 0.0f, labelEm = 0.0f, nameW = 0.0f, labelW = 0.0f;
-    static int measuredFace = -1;
-    static float measuredScale = 0.0f;
-    if (nameEm == 0.0f || measuredFace != g_UiFont.GetFaceKey() || measuredScale != g_M.textScale)
-    {
-        measuredFace = g_UiFont.GetFaceKey();
-        measuredScale = g_M.textScale;
-        nameEm = BoldEm(1.1f);
-        labelEm = BoldEm(BETA_LABEL_SIZE);
-        nameW = TextWidth("Omni360", 1.1f, true);
-        labelW = TextWidth("BETA", BETA_LABEL_SIZE, true);
-    }
-
-    BetaBadge b;
-    const float nameTop = g_M.headerY + S(4.0f);
-    const float capMid = nameTop + LineHeight(1.1f) * (0.5f + TEXT_CAP_DROP);
-    const BoldGlyphs g = BoldGlyphsInUse();
-    b.h = g.cap / g.em * labelEm * 2.0f;
-    b.w = labelW + b.h * 0.9f;
-    b.x = g_M.safeX + nameW + nameEm * 0.07f;
-    b.centerY = capMid - (g.digitTop - g.cap * 0.5f) / g.em * nameEm;
-    return b;
-}
-
 static float StorageRingSize()
 {
     return S(60.0f);
@@ -4541,6 +4574,19 @@ static float PageBottom()
 static float StorageCenterY()
 {
     return g_M.footerY - S(8.0f);
+}
+
+// The ring and its words, when there's room under the pages for them.
+static bool StorageRingFits()
+{
+    if (g_sidebar.storageUsed < 0.0f)
+        return false;
+    return g_sidebar.sectionCount > 0 || StorageCenterY() - StorageRingSize() * 0.5f - S(14.0f) >= NavPagesBottom();
+}
+
+bool SidebarStorageFits()
+{
+    return StorageRingFits();
 }
 
 static void DrawNavIcon(int icon, float cx, float cy, float size, D3DCOLOR tint); // with Home's nav row
@@ -4566,22 +4612,12 @@ static bool LayOutQueuePreview(QueuePreviewLayout *p)
     p->barH = S(4.0f);
     const float h = p->nameH + p->lineH + S(8.0f) + p->barH; // the name, then one line
 
-    const float bottom = g_sidebar.storageUsed >= 0.0f
+    const float bottom = StorageRingFits()
                              ? StorageCenterY() - StorageRingSize() * 0.5f - S(26.0f)
                              : StorageCenterY();
     p->top = bottom - h;
     p->barY = bottom - p->barH;
-
-    float pagesBottom = 0.0f;
-    for (int page = 0; page < SHELL_PAGE_COUNT; ++page)
-    {
-        if (!NavShown(page))
-            continue;
-        const float b = NavItemY(page) + NavItemHeight();
-        if (b > pagesBottom)
-            pagesBottom = b;
-    }
-    return p->top >= pagesBottom + S(18.0f);
+    return p->top >= NavPagesBottom() + S(18.0f);
 }
 
 static void DrawQueuePreviewQuads()
@@ -4626,15 +4662,6 @@ static void DrawSidebarQuads(bool focused)
 
     DrawRect(0.0f, 0.0f, g_M.sidebarW, g_M.screenH, COL_RAIL);
 
-    // The brand's green underline.
-    FillRound(g_M.safeX, g_M.headerY + S(4.0f) + LineHeight(1.1f) * 1.2f + S(8.0f), S(28.0f), S(4.0f), R(2.0f), COL_GREEN);
-
-    if (IsBetaBuild())
-    {
-        const BetaBadge beta = LayOutBetaBadge();
-        FillRound(beta.x, beta.centerY - beta.h * 0.5f, beta.w, beta.h, beta.h * 0.5f, COL_GREEN);
-    }
-
     // The divider splits the things you browse from the Queue, where what's
     // on its way into them is. Not over a page's own sections (Settings').
     if (g_sidebar.sectionCount == 0 && NavShown(SHELL_PAGE_QUEUE))
@@ -4660,22 +4687,27 @@ static void DrawSidebarQuads(bool focused)
         if (!NavShown(page))
             continue;
         const float y = NavItemY(page);
+        const float plateH = NavPlateHeight(page);
+        const bool kind = IsKindPage(page);
 
         if (page == g_sidebar.page)
         {
-            FillRound(g_M.navX, y, g_M.navW, itemH, g_M.radius, COL_SURFACE_HI);
-            FillRound(g_M.navX + S(8.0f), y + S(14.0f), S(4.0f), itemH - S(28.0f), R(2.0f), COL_GREEN);
+            const float barInset = kind ? S(9.0f) : S(14.0f);
+            FillRound(g_M.navX, y, g_M.navW, plateH, g_M.radius, COL_SURFACE_HI);
+            FillRound(g_M.navX + S(8.0f), y + barInset, S(4.0f), plateH - barInset * 2.0f, R(2.0f), COL_GREEN);
             if (focused && !g_sidebar.storageFocused)
-                FocusRing(g_M.navX, y, g_M.navW, itemH, g_M.radius);
+                FocusRing(g_M.navX, y, g_M.navW, plateH, g_M.radius);
         }
 
-        DrawNavIcon(NavIconForPage(page), SidebarIconX(), y + itemH * 0.5f, S(SIDEBAR_ICON_SIZE),
-                    page == g_sidebar.page ? COL_TEXT : COL_TEXT2);
+        if (!kind)
+            DrawNavIcon(NavIconForPage(page), SidebarIconX(), y + itemH * 0.5f, S(SIDEBAR_ICON_SIZE),
+                        page == g_sidebar.page ? COL_TEXT : COL_TEXT2);
 
         NavCount count;
         if (NavCountFor(page, &count))
         {
-            FillRound(NavRight() - count.w, y + (itemH - count.h) * 0.5f, count.w, count.h, count.h * 0.5f,
+            const float countH = kind ? S(22.0f) : count.h;
+            FillRound(NavRight() - count.w, y + (plateH - countH) * 0.5f, count.w, countH, countH * 0.5f,
                       page == SHELL_PAGE_QUEUE ? COL_GREEN : COL_TRACK);
         }
     }
@@ -4683,7 +4715,7 @@ static void DrawSidebarQuads(bool focused)
     DrawQueuePreviewQuads();
 
     // Storage: how full the drive content installs to is, as a ring.
-    if (g_sidebar.storageUsed >= 0.0f)
+    if (StorageRingFits())
     {
         const float ring = StorageRingSize();
         float used = g_sidebar.storageUsed > 1.0f ? 1.0f : g_sidebar.storageUsed;
@@ -4706,14 +4738,6 @@ static void DrawSidebarText(bool focused)
 
     (void)focused; // the focus ring is the whole difference, and it's a quad
 
-    Text(g_M.safeX, g_M.headerY + S(4.0f), 1.1f, COL_TEXT, "Omni360", 0, 0.0f, true);
-
-    if (IsBetaBuild())
-    {
-        const BetaBadge beta = LayOutBetaBadge();
-        TextMid(beta.x + beta.w * 0.5f, beta.centerY, BETA_LABEL_SIZE, COL_ON_ACCENT, "BETA", ATGFONT_CENTER_X, 0.0f, true);
-    }
-
     const float itemH = NavItemHeight();
 
     for (int s = 0; s < g_sidebar.sectionCount; ++s)
@@ -4729,25 +4753,26 @@ static void DrawSidebarText(bool focused)
         if (!NavShown(page))
             continue;
         const bool current = (page == g_sidebar.page);
-        const float centerY = NavItemY(page) + itemH * 0.5f;
+        const bool kind = IsKindPage(page);
+        const float centerY = NavItemY(page) + NavPlateHeight(page) * 0.5f;
         const float textX = SidebarTextX();
         float nameMaxW = NavRight() - textX;
 
         NavCount count;
         if (NavCountFor(page, &count))
         {
-            TextMid(NavRight() - count.w * 0.5f, centerY, 0.68f, page == SHELL_PAGE_QUEUE ? COL_ON_ACCENT : COL_TEXT,
-                    count.text, ATGFONT_CENTER_X, 0.0f, true);
+            TextMid(NavRight() - count.w * 0.5f, centerY, kind ? 0.62f : 0.68f,
+                    page == SHELL_PAGE_QUEUE ? COL_ON_ACCENT : COL_TEXT, count.text, ATGFONT_CENTER_X, 0.0f, true);
             nameMaxW -= count.w + S(12.0f);
         }
 
-        TextMid(textX, centerY, 0.95f, current ? COL_TEXT : COL_TEXT2, Tr(kShellPageNames[page]),
+        TextMid(textX, centerY, kind ? 0.8f : 0.95f, current ? COL_TEXT : COL_TEXT2, Tr(kShellPageNames[page]),
                 ATGFONT_TRUNCATED, nameMaxW, current);
     }
 
     DrawQueuePreviewText();
 
-    if (g_sidebar.storageUsed >= 0.0f)
+    if (StorageRingFits())
     {
         const float ring = StorageRingSize();
         const float ringTop = StorageCenterY() - ring * 0.5f;
@@ -6114,6 +6139,11 @@ static void ReleaseStoreCovers()
     g_storeCoverCount = 0;
 }
 
+// How many of the covers on screen RequestMissingStoreCovers last asked for;
+// -1: ask again whatever's on screen. Here, so a cover let go of on arrival
+// can say so.
+static int g_storeCoversAskedCount = -1;
+
 static void AddStoreCover(unsigned long titleId, D3DTexture *texture)
 {
     int slot = g_storeCoverCount;
@@ -6133,6 +6163,20 @@ static void AddStoreCover(unsigned long titleId, D3DTexture *texture)
         if (g_storeCovers[slot].lastUsed + 1 >= g_storeFrame)
         {
             texture->Release();
+            // Asked for again when the page next asks, rather than only once
+            // what's on screen changes - which, with the screen still, is
+            // never.
+            g_storeCoversAskedCount = -1;
+            static DWORD loggedAt = 0;
+            if (GetTickCount() - loggedAt > 2000)
+            {
+                loggedAt = GetTickCount();
+                int fresh = 0;
+                for (int i = 0; i < g_storeCoverCount; ++i)
+                    fresh += g_storeCovers[i].lastUsed + 1 >= g_storeFrame ? 1 : 0;
+                dprintf("[covers] Store cover %08lX let go on arrival: %d of %d drawn this frame or the last\n",
+                        titleId, fresh, g_storeCoverCount);
+            }
             return;
         }
         g_storeCovers[slot].texture->Release();
@@ -10776,6 +10820,11 @@ static bool g_alertYCancels = false;
 static const WCHAR *g_alertYLabel = NULL;
 static bool g_alertYPressed = false;
 
+// Set around a list whose X is a second action on the focused row - see
+// ShowAlertListXActionUI: its word for each row, NULL where it does nothing.
+static const WCHAR *const *g_alertXLabels = NULL;
+static bool g_alertXPressed = false;
+
 // Set around a list of rows each turned on or off - see ShowAlertToggleListUI:
 // A's word for each row, and B's.
 static const WCHAR *const *g_alertRowPickLabels = NULL;
@@ -10791,6 +10840,22 @@ static const unsigned char *g_alertQr = NULL; // size * size, 1 for a dark modul
 static int g_alertQrSize = 0;
 static bool (*g_alertPoll)() = NULL;
 #define ALERT_QR 190.0f
+
+// A list's prompts with X just before B, which stays last - or without it,
+// where label is NULL. withoutX: how many there are without it. Returns how
+// many there are now.
+static int AlertXHint(ButtonHint *hints, int withoutX, const ButtonHint &back, const WCHAR *label)
+{
+    int count = withoutX - 1;
+    if (label != NULL)
+    {
+        hints[count].sprite = SpriteForButton(UI_BUTTON_X);
+        hints[count++].label = label;
+    }
+    hints[count++] = back;
+    LayoutButtonHintsRight(hints, count);
+    return count;
+}
 
 static int RunAlert(const char *heading, const char *message, const char *detailLine, int maxMessageLines,
                     const char **labels, int count, const char **rowLabels, const char **rowNotes, int listCount,
@@ -10925,6 +10990,8 @@ static int RunAlert(const char *heading, const char *message, const char *detail
         hints[hintCount++].label = list ? (g_alertBackLabel != NULL ? g_alertBackLabel : TrW(STR_BUTTON_BACK))
                                         : TrW(STR_BUTTON_CANCEL);
     }
+    const int hintsWithoutX = hintCount;
+    const ButtonHint backHint = hints[hintCount - 1];
     LayoutButtonHintsRight(hints, hintCount);
 
     // A row's icon, when the list has them, sits before its label.
@@ -10943,6 +11010,8 @@ static int RunAlert(const char *heading, const char *message, const char *detail
         hints[0].label = g_alertRowPickLabels[focus];
         LayoutButtonHintsRight(hints, hintCount);
     }
+    if (list && g_alertXLabels != NULL)
+        hintCount = AlertXHint(hints, hintsWithoutX, backHint, g_alertXLabels[focus]);
     int result = -1;
     // One that follows another over the same held backdrop starts open: the
     // page is dimmed already, and fading it in again flashed.
@@ -10993,6 +11062,14 @@ static int RunAlert(const char *heading, const char *message, const char *detail
                 result = focus;
                 closing = true;
             }
+            else if (list && g_alertXLabels != NULL && g_alertXLabels[focus] != NULL &&
+                     (input.pressed & XINPUT_GAMEPAD_X) && AlertRowPicks(rowKinds, focus))
+            {
+                PlayUiSound(UI_SOUND_SELECT);
+                g_alertXPressed = true;
+                result = focus;
+                closing = true;
+            }
             else
             {
                 int to = focus;
@@ -11024,6 +11101,8 @@ static int RunAlert(const char *heading, const char *message, const char *detail
                         hints[0].label = g_alertRowPickLabels[focus];
                         LayoutButtonHintsRight(hints, hintCount);
                     }
+                    if (list && g_alertXLabels != NULL)
+                        hintCount = AlertXHint(hints, hintsWithoutX, backHint, g_alertXLabels[focus]);
                     scroll = DialogListScroll(focus, listCount, rowsShown, scroll);
                     // A heading just above stays in view with its first row.
                     if (focus > 0 && !AlertRowFocuses(rowKinds, focus - 1) && focus - 1 < scroll)
@@ -11286,6 +11365,20 @@ int ShowAlertListYActionUI(const char *heading, const char *message, const char 
     *yPressed = g_alertYPressed && result >= 0;
     g_alertYLabel = NULL;
     g_alertYPressed = false;
+    return result;
+}
+
+int ShowAlertListXActionUI(const char *heading, const char *message, const char **labels, const char **notes,
+                           int count, int focus, bool notesBelow, const WCHAR *const *xLabels, bool *xPressed,
+                           const char *detailLine)
+{
+    g_alertXLabels = xLabels;
+    g_alertXPressed = false;
+    const int result =
+        RunAlert(heading, message, detailLine, 5, NULL, 0, labels, notes, count, focus, NULL, NULL, notesBelow);
+    *xPressed = g_alertXPressed && result >= 0;
+    g_alertXLabels = NULL;
+    g_alertXPressed = false;
     return result;
 }
 
@@ -13374,6 +13467,16 @@ static void PumpWallpaperArt()
     }
 }
 
+// The previous profile's Home wallpaper must not flash while the new one
+// loads (or stay on screen if the new profile has no wallpaper).
+void UiForgetHomeWallpaper()
+{
+    if (g_homeWallTex != NULL)
+        g_homeWallTex->Release();
+    g_homeWallTex = NULL;
+    g_homeWallW = g_homeWallH = 0.0f;
+}
+
 void UiForgetWallpaperPreviews(int from)
 {
     for (int i = 0; i < WALLPAPER_TEX_MAX; ++i)
@@ -13742,7 +13845,7 @@ void RenderWhosPlayingFrame(const WhosPlayingView &view, const UiHint *hints, in
         return;
     DarkThemeScope darkScope; // over the wallpaper: white text on any theme
 
-    const int items = view.count + 2;
+    const int items = view.count + (view.switching ? 1 : 2);
     static float grow[WHO_PICTURES_MAX + 2];
     static float rowX = -1.0f;
     static bool started = false;
@@ -13804,7 +13907,8 @@ void RenderWhosPlayingFrame(const WhosPlayingView &view, const UiHint *hints, in
 
     g_UiFont.Begin();
 
-    TextMid(g_M.screenW * 0.5f, g_M.screenH * 0.2f, 2.0f, 0xFFFFFFFF, Tr(STR_WHOS_PLAYING), ATGFONT_CENTER_X);
+    TextMid(g_M.screenW * 0.5f, g_M.screenH * 0.2f, 2.0f, 0xFFFFFFFF,
+            view.title != NULL ? view.title : Tr(STR_WHOS_PLAYING), ATGFONT_CENTER_X);
     for (int i = 0; i < items && i < WHO_PICTURES_MAX + 2; ++i)
     {
         if (cx[i] + d[i] < 0.0f || cx[i] - d[i] > g_M.screenW)
@@ -23104,6 +23208,11 @@ void RenderStoreFrame(StorePageView &view, const UiHint *hints, int hintCount)
         const float top = L.rowsY + row * L.rowPitch + sy;
         if (TextInClip(top, LineHeight(0.95f) * 1.2f))
             Text(g_M.contentX, top, 0.95f, COL_TEXT, rv.name, 0, 0.0f, true);
+        // Off screen, as the tiles' loop skips it: StoreCoverFor below marks
+        // a cover as on screen, and 16 rows of them can mark more than the
+        // Store keeps - see RenderStoreRowsFrame's.
+        if (top + L.rowPitch < clipTop || top > clipBottom)
+            continue;
         const int first = (int)floorf(rowShown[row]);
         for (int i = first; i < rv.count && i <= first + L.across; ++i)
         {
@@ -23150,7 +23259,7 @@ void RenderStoreFrame(StorePageView &view, const UiHint *hints, int hintCount)
 }
 
 // The rows page's sideways glide, as g_rowShown is the front page's.
-static float g_rowsPageShown[STORE_ROWS_MAX];
+static float g_rowsPageShown[STORE_PAGE_ROWS_MAX];
 static bool g_rowsPageShownPlaced = false;
 
 // The middle of a featured tile, across - only where it is across matters
@@ -23190,6 +23299,43 @@ int StoreRowsColumnUnder(int count, int i)
     const StoreLayout L = LayOutStore();
     const int column = (int)floorf((FeaturedMidX(count, i) - g_M.contentX) / (L.rowTile + L.rowGap));
     return column < 0 ? 0 : (column > L.across - 1 ? L.across - 1 : column);
+}
+
+// A rows page tile's pill: INSTALLED, else its StoreTilePill - PC REQUIRED
+// in amber to stand out, NO RELEASE in grey, UNOFFICIAL in blue - else none
+// (NULL), and its fill.
+static const char *TilePillText(bool installed, const unsigned char *pills, int i, DWORD *fill)
+{
+    *fill = COL_PILL;
+    if (installed)
+        return Tr(STR_PILL_INSTALLED);
+    const int pill = pills != NULL ? pills[i] : STORE_TILE_PILL_NONE;
+    if (pill == STORE_TILE_PILL_PC_REQUIRED)
+    {
+        *fill = COL_PILL_PC;
+        return Tr(STR_PILL_PC_REQUIRED);
+    }
+    if (pill == STORE_TILE_PILL_NO_RELEASE)
+    {
+        *fill = COL_PILL_NONE;
+        return Tr(STR_PILL_NO_RELEASE);
+    }
+    if (pill == STORE_TILE_PILL_UNOFFICIAL)
+    {
+        *fill = COL_PILL_COPY;
+        return Tr(STR_PILL_UNOFFICIAL);
+    }
+    return NULL;
+}
+
+static const char *RowsTilePill(const StoreRowsView &view, int row, int i, DWORD *fill)
+{
+    return TilePillText(view.installed[row] != NULL && view.installed[row][i], view.tilePill[row], i, fill);
+}
+
+static const char *FeaturedTilePill(const StoreRowsView &view, int i, DWORD *fill)
+{
+    return TilePillText(view.featuredInstalled != NULL && view.featuredInstalled[i], view.featuredTilePill, i, fill);
 }
 
 void RenderStoreRowsFrame(StoreRowsView &view, const UiHint *hints, int hintCount)
@@ -23233,7 +23379,7 @@ void RenderStoreRowsFrame(StoreRowsView &view, const UiHint *hints, int hintCoun
     if (view.grid)
         L.rowPitch = L.rowTile + L.rowGap; // the rows' tiles as close as a row's
 
-    const int rowCount = view.rowCount < STORE_ROWS_MAX ? view.rowCount : STORE_ROWS_MAX;
+    const int rowCount = view.rowCount < STORE_PAGE_ROWS_MAX ? view.rowCount : STORE_PAGE_ROWS_MAX;
     if (view.focusRow > rowCount - 1) view.focusRow = rowCount - 1;
     if (view.focusRow < 0) view.focusRow = 0;
     const int focusRow = view.focusRow;
@@ -23286,7 +23432,7 @@ void RenderStoreRowsFrame(StoreRowsView &view, const UiHint *hints, int hintCoun
             g_rowsPageShown[r] = (float)view.rows[r].scroll;
         g_rowsPageShownPlaced = true;
     }
-    float rowShown[STORE_ROWS_MAX];
+    float rowShown[STORE_PAGE_ROWS_MAX];
     for (int r = 0; r < rowCount; ++r)
         rowShown[r] = Glide(g_rowsPageShown[r], view.rows[r].scroll);
 
@@ -23353,10 +23499,11 @@ void RenderStoreRowsFrame(StoreRowsView &view, const UiHint *hints, int hintCoun
         if (y + h < clipTop || y > clipBottom)
             continue;
         DrawFeaturedTile(view.featured[i].titleId, x, y, w, h);
-        if (view.featuredInstalled != NULL && view.featuredInstalled[i])
+        DWORD fill;
+        if (const char *pill = FeaturedTilePill(view, i, &fill))
         {
-            const TilePill p = PillFor(Tr(STR_PILL_INSTALLED), x, y, w);
-            FillRound(p.x, p.y, p.w, p.h, p.h * 0.5f, COL_PILL);
+            const TilePill p = PillFor(pill, x, y, w);
+            FillRound(p.x, p.y, p.w, p.h, p.h * 0.5f, fill);
         }
     }
     if (heroCount > 0)
@@ -23385,10 +23532,11 @@ void RenderStoreRowsFrame(StoreRowsView &view, const UiHint *hints, int hintCoun
             float x, y;
             StoreRowTileRect(L, row, i, rowShown[row], &x, &y);
             DrawTileArt(cover, NULL, x, y + sy, L.rowTile, L.rowTile);
-            if (view.installed[row] != NULL && view.installed[row][i])
+            DWORD fill;
+            if (const char *pill = RowsTilePill(view, row, i, &fill))
             {
-                const TilePill p = PillFor(Tr(STR_PILL_INSTALLED),x, y + sy, L.rowTile);
-                FillRound(p.x, p.y, p.w, p.h, p.h * 0.5f, COL_PILL);
+                const TilePill p = PillFor(pill, x, y + sy, L.rowTile);
+                FillRound(p.x, p.y, p.w, p.h, p.h * 0.5f, fill);
             }
         }
     }
@@ -23401,10 +23549,11 @@ void RenderStoreRowsFrame(StoreRowsView &view, const UiHint *hints, int hintCoun
         DrawTileArt(cover, NULL, gx, gy, gw, gh);
         if (cover != NULL)
             FillRoundGradient(gx, gy + gh * 0.55f, gw, gh * 0.45f, r, 0x00000000, 0xD9000000, true);
-        if (view.installed[focusRow] != NULL && view.installed[focusRow][focusPlace])
+        DWORD fill;
+        if (const char *pill = RowsTilePill(view, focusRow, focusPlace, &fill))
         {
-            const TilePill p = PillFor(Tr(STR_PILL_INSTALLED),gx, gy, gw);
-            FillRound(p.x, p.y, p.w, p.h, p.h * 0.5f, COL_PILL);
+            const TilePill p = PillFor(pill, gx, gy, gw);
+            FillRound(p.x, p.y, p.w, p.h, p.h * 0.5f, fill);
         }
         FocusRing(gx, gy, gw, gh, r);
     }
@@ -23412,10 +23561,11 @@ void RenderStoreRowsFrame(StoreRowsView &view, const UiHint *hints, int hintCoun
     {
         ShadowRound(gx, gy + S(10.0f), gw, gh, r, S(26.0f), COL_SHADOW);
         DrawFeaturedTile(view.featured[view.featuredFocus].titleId, gx, gy, gw, gh);
-        if (view.featuredInstalled != NULL && view.featuredInstalled[view.featuredFocus])
+        DWORD fill;
+        if (const char *pill = FeaturedTilePill(view, view.featuredFocus, &fill))
         {
-            const TilePill p = PillFor(Tr(STR_PILL_INSTALLED), gx, gy, gw);
-            FillRound(p.x, p.y, p.w, p.h, p.h * 0.5f, COL_PILL);
+            const TilePill p = PillFor(pill, gx, gy, gw);
+            FillRound(p.x, p.y, p.w, p.h, p.h * 0.5f, fill);
         }
         FocusRing(gx, gy, gw, gh, r);
     }
@@ -23470,12 +23620,12 @@ void RenderStoreRowsFrame(StoreRowsView &view, const UiHint *hints, int hintCoun
         if (focused)
             x = gx, y = gy, w = gw, h = gh;
 
-        if (view.featuredInstalled != NULL && view.featuredInstalled[i])
+        DWORD fill;
+        if (const char *pill = FeaturedTilePill(view, i, &fill))
         {
-            const TilePill p = PillFor(Tr(STR_PILL_INSTALLED), x, y, w);
+            const TilePill p = PillFor(pill, x, y, w);
             if (TextInClip(p.y, p.h))
-                TextMid(p.x + p.w * 0.5f, p.y + p.h * 0.5f, 0.56f, COL_ON_IMAGE, Tr(STR_PILL_INSTALLED),
-                        ATGFONT_CENTER_X, 0.0f, true);
+                TextMid(p.x + p.w * 0.5f, p.y + p.h * 0.5f, 0.56f, COL_ON_IMAGE, pill, ATGFONT_CENTER_X, 0.0f, true);
         }
         if (i == 0)
         {
@@ -23522,6 +23672,13 @@ void RenderStoreRowsFrame(StoreRowsView &view, const UiHint *hints, int hintCoun
         const float top = L.rowsY + row * L.rowPitch + sy;
         if (pass == 0 && rv.name != NULL && rv.name[0] != '\0' && TextInClip(top, LineHeight(0.95f) * 1.2f))
             Text(g_M.contentX, top, 0.95f, COL_TEXT, rv.name, 0, 0.0f, true);
+        // Off screen, as the tiles' loop above skips it - and not only for
+        // the time: StoreCoverFor marks a cover as on screen, and the Ports
+        // page's 132 tiles marked all 80 of the Store's covers each frame,
+        // so every one arriving for the rows further down was let go
+        // (2026-12-29). The focused tile is drawn grown, so it stays.
+        if ((top + L.rowLabelH + L.rowTile < clipTop || top > clipBottom) && !(hasFocus && row == focusRow))
+            continue;
         const int first = (int)floorf(rowShown[row]);
         for (int i = first; i < rv.count && i <= first + L.across + 1; ++i)
         {
@@ -23538,13 +23695,13 @@ void RenderStoreRowsFrame(StoreRowsView &view, const UiHint *hints, int hintCoun
             if (focused)
                 x = gx, y = gy, s = gw;
 
-            const TilePill installedPill = PillFor(Tr(STR_PILL_INSTALLED), x, y, s);
-            if (view.installed[row] != NULL && view.installed[row][i] &&
-                TextInClip(installedPill.y, installedPill.h))
+            DWORD fill;
+            const char *pill = RowsTilePill(view, row, i, &fill);
+            if (pill != NULL)
             {
-                const TilePill &p = installedPill;
-                TextMid(p.x + p.w * 0.5f, p.y + p.h * 0.5f, 0.56f, COL_ON_IMAGE, Tr(STR_PILL_INSTALLED), ATGFONT_CENTER_X, 0.0f,
-                        true);
+                const TilePill p = PillFor(pill, x, y, s);
+                if (TextInClip(p.y, p.h))
+                    TextMid(p.x + p.w * 0.5f, p.y + p.h * 0.5f, 0.56f, COL_ON_IMAGE, pill, ATGFONT_CENTER_X, 0.0f, true);
             }
 
             const bool hasArt = StoreCoverFor(rv.tiles[i].titleId) != NULL;
@@ -23559,7 +23716,7 @@ void RenderStoreRowsFrame(StoreRowsView &view, const UiHint *hints, int hintCoun
             {
                 // Under the pill, when there's one - and as many of its lines
                 // as fit, on a row the foot of the page cuts off.
-                const float nameTop = (view.installed[row] != NULL && view.installed[row][i]) ? y + S(44.0f) : y + pad;
+                const float nameTop = pill != NULL ? y + S(44.0f) : y + pad;
                 const float lineH = LineHeight(0.74f) * 1.2f;
                 int lines = 4;
                 if (g_clipOn)
@@ -23777,7 +23934,6 @@ int StoreGridColumns()
 // Asks for the Store covers of the games on screen that don't have one yet,
 // if that list has changed since last asked.
 static unsigned long g_storeCoversAsked[MAX_STORE_COVERS];
-static int g_storeCoversAskedCount = -1; // -1: ask again whatever's on screen
 
 static void RequestMissingStoreCovers(const unsigned long *want, int wantCount)
 {
@@ -24369,11 +24525,20 @@ static unsigned long g_similarFor = 0xFFFFFFFF;
 #define STORE_GAME_VERSION_MAX_W 320.0f
 #define STORE_GAME_CHEVRON_W     30.0f
 
+// Whether that button has only versionShort on it: StoreGameButtonPad says,
+// before the row is drawn.
+static bool g_storeVersionShort = false;
+
+static const char *StoreGameButtonText(const StoreGameView &view, int i)
+{
+    return (i == STORE_GAME_BUTTON_VERSIONS && g_storeVersionShort) ? view.versionShort : view.buttons[i];
+}
+
 static float StoreGameLabelWidth(const StoreGameView &view, int i)
 {
     if (view.buttons[i] == NULL)
         return 0.0f;
-    float w = TextWidth(view.buttons[i], 0.92f, true);
+    float w = TextWidth(StoreGameButtonText(view, i), 0.92f, true);
     if (i == STORE_GAME_BUTTON_VERSIONS)
     {
         if (w > S(STORE_GAME_VERSION_MAX_W))
@@ -24393,9 +24558,11 @@ static float StoreGameLabelWidth(const StoreGameView &view, int i)
 
 // The room around each label, together: 56px, unless the buttons shown
 // wouldn't fit across - four on HD, or three on SD - when it shrinks to make
-// them.
+// them. If that's not enough either ("USA - Smaller download" beside Trainer
+// and Manage, in the library), the version is cut down to its place.
 static float StoreGameButtonPad(const StoreGameView &view, float availableW)
 {
+    g_storeVersionShort = false;
     float labels = 0.0f;
     int shown = 0;
     for (int i = 0; i < STORE_GAME_BUTTONS; ++i)
@@ -24409,6 +24576,13 @@ static float StoreGameButtonPad(const StoreGameView &view, float availableW)
     if (shown == 0)
         return S(56.0f);
     float pad = (availableW - labels - (shown - 1) * S(16.0f)) / shown;
+    if (pad < S(20.0f) && view.buttons[STORE_GAME_BUTTON_VERSIONS] != NULL && view.versionShort != NULL)
+    {
+        labels -= StoreGameLabelWidth(view, STORE_GAME_BUTTON_VERSIONS);
+        g_storeVersionShort = true;
+        labels += StoreGameLabelWidth(view, STORE_GAME_BUTTON_VERSIONS);
+        pad = (availableW - labels - (shown - 1) * S(16.0f)) / shown;
+    }
     if (pad > S(56.0f))
         pad = S(56.0f);
     if (pad < S(20.0f))
@@ -24704,7 +24878,8 @@ void RenderStoreGameFrame(StoreGameView &view, const UiHint *hints, int hintCoun
 
     // An Original Xbox game's support, as a pill at the start of the line
     // under its name - its details, when LaunchBox has them, after it.
-    const bool supportBadge = (!view.loading && view.xboxSupport != STORE_XBOX_NONE);
+    // A page's own pill (a port's PC REQUIRED) takes the same place.
+    const bool supportBadge = (!view.loading && (view.xboxSupport != STORE_XBOX_NONE || view.badge != NULL));
     // Green, amber, red and grey; amber is light, so it takes dark text.
     StringId supportText = STR_OFFICIALLY_SUPPORTED;
     D3DCOLOR supportFill = COL_GREEN, supportInk = COL_ON_ACCENT;
@@ -24725,6 +24900,12 @@ void RenderStoreGameFrame(StoreGameView &view, const UiHint *hints, int hintCoun
         break;
     }
     const char *supportLabel = Tr(supportText);
+    if (view.badge != NULL)
+    {
+        supportLabel = view.badge;
+        supportFill = (D3DCOLOR)view.badgeFill;
+        supportInk = COL_TEXT;
+    }
     const float badgeH = S(30.0f);
     const float badgeW = TextWidth(supportLabel, 0.72f, true) + S(28.0f);
     const float badgeY = L.metaY + (LineHeight(0.86f) * 1.2f - badgeH) * 0.5f;
@@ -24836,6 +25017,13 @@ void RenderStoreGameFrame(StoreGameView &view, const UiHint *hints, int hintCoun
         TextFit(L.textX, L.titleY, 1.9f, COL_TEXT, view.name, textW, true);
     if (view.indie && view.coverKey == 0 && TextInClip(L.top, L.boxS))
         DrawIndieTileName(g_M.contentX, L.top, L.boxS, L.boxS, COL_TEXT, view.name);
+    else if (view.nameOnBox && (view.coverKey == 0 || StoreCoverFor(view.coverKey) == NULL) &&
+             TextInClip(L.top, L.boxS))
+    {
+        const float pad = S(14.0f);
+        TextWrapped(g_M.contentX + pad, L.top + pad, 0.86f, COL_TEXT2, view.name, L.boxS - pad * 2.0f,
+                    LineHeight(0.86f) * 1.2f, 4, true);
+    }
 
     if (TextInClip(L.metaY, LineHeight(0.86f) * 1.2f))
     {
@@ -24901,7 +25089,8 @@ void RenderStoreGameFrame(StoreGameView &view, const UiHint *hints, int hintCoun
             // From the left, cut short where it's long, the chevron after.
             const float labelW = bw - buttonPad - (view.versionPicker ? S(STORE_GAME_CHEVRON_W) : 0.0f);
             TextMid(bx + buttonPad * 0.5f, L.buttonsY + L.buttonH * 0.5f, 0.92f,
-                    view.buttonDisabled[i] ? COL_TEXT2 : COL_TEXT, view.buttons[i], ATGFONT_TRUNCATED, labelW, true);
+                    view.buttonDisabled[i] ? COL_TEXT2 : COL_TEXT, StoreGameButtonText(view, i), ATGFONT_TRUNCATED, labelW,
+                    true);
         }
         else if (TextInClip(L.buttonsY, L.buttonH) && bx + bw <= textRight)
             TextMid(bx + bw * 0.5f, L.buttonsY + L.buttonH * 0.5f, 0.92f,
@@ -24984,6 +25173,137 @@ void RenderStoreGameFrame(StoreGameView &view, const UiHint *hints, int hintCoun
     g_UiFont.End();
 
     EndFrame();
+}
+
+int ShowStoreItemPageUI(const StoreItemPageView &v)
+{
+    if (!g_Initialized)
+        return -1;
+
+    // The game page's own drawing, with what an item has: no screenshots,
+    // ratings, achievements or More like this - its wallpaper and box are
+    // its art, by its key. Its buttons go where a game's Install, DLC and
+    // Title updates do: their labels centred.
+    static const int kSlots[STORE_ITEM_BUTTONS] = { STORE_GAME_BUTTON_INSTALL, STORE_GAME_BUTTON_DLC,
+                                                    STORE_GAME_BUTTON_UPDATES };
+    StoreGameView view;
+    memset(&view, 0, sizeof(view));
+    view.titleId = v.artKey;
+    view.coverKey = v.artKey;
+    view.name = v.name;
+    view.meta = v.meta;
+    view.players = v.line; // the line under the facts
+    view.description = v.about;
+    int shown = 0;
+    for (int b = 0; b < STORE_ITEM_BUTTONS && v.buttons[b] != NULL; ++b, ++shown)
+    {
+        view.buttons[kSlots[b]] = v.buttons[b];
+        view.buttonDisabled[kSlots[b]] = v.buttonDisabled[b];
+    }
+    view.install = v.firstGreen ? STORE_INSTALL_AVAILABLE : STORE_INSTALL_INSTALLED; // otherwise plain
+    if (v.pill == STORE_TILE_PILL_PC_REQUIRED)
+    {
+        view.badge = Tr(STR_PILL_PC_REQUIRED);
+        view.badgeFill = COL_PILL_PC;
+    }
+    else if (v.pill == STORE_TILE_PILL_NO_RELEASE)
+    {
+        view.badge = Tr(STR_PILL_NO_RELEASE);
+        view.badgeFill = COL_PILL_NONE;
+    }
+    else if (v.pill == STORE_TILE_PILL_UNOFFICIAL)
+    {
+        view.badge = Tr(STR_PILL_UNOFFICIAL);
+        view.badgeFill = COL_PILL_COPY;
+    }
+    view.nameOnBox = true;
+    view.focused = true;
+    RequestStoreArt(v.artKey, STORE_ART_BACKGROUND);
+
+    const bool hasAbout = v.about != NULL && v.about[0] != '\0';
+    int button = 0; // the focused one, while About hasn't focus
+    bool onAbout = false;
+    int chosen = -1;
+    ResyncUiInput();
+    for (;;)
+    {
+        const UiInput input = PollUiInput();
+        if (input.pressed & XINPUT_GAMEPAD_B)
+        {
+            PlayUiSound(UI_SOUND_BACK);
+            break;
+        }
+        if ((input.pressed & XINPUT_GAMEPAD_Y) && v.yLabel != NULL)
+        {
+            PlayUiSound(UI_SOUND_SELECT);
+            chosen = STORE_ITEM_Y;
+            break;
+        }
+        if (input.pressed & XINPUT_GAMEPAD_A)
+        {
+            if (onAbout || (shown > 0 && v.buttonShowsAbout[button] && hasAbout))
+            {
+                // All of it, as a game's synopsis is shown.
+                const char *close[] = { Tr(STR_SYSTEM_CLOSE) };
+                ShowAlertButtonsUI(v.name, v.about, NULL, close, 1, 20);
+                ResyncUiInput();
+                continue;
+            }
+            if (shown > 0 && !v.buttonDisabled[button])
+            {
+                PlayUiSound(UI_SOUND_SELECT);
+                chosen = button;
+                break;
+            }
+        }
+        // Along the buttons, and down to About.
+        if (input.nav == XINPUT_GAMEPAD_DPAD_DOWN && !onAbout && hasAbout)
+        {
+            onAbout = true;
+            PlayUiSound(UI_SOUND_MOVE);
+        }
+        else if (input.nav == XINPUT_GAMEPAD_DPAD_UP && onAbout)
+        {
+            onAbout = false;
+            PlayUiSound(UI_SOUND_MOVE);
+        }
+        else if (!onAbout && input.nav == XINPUT_GAMEPAD_DPAD_LEFT && button > 0)
+        {
+            button--;
+            PlayUiSound(UI_SOUND_MOVE);
+        }
+        else if (!onAbout && input.nav == XINPUT_GAMEPAD_DPAD_RIGHT && button + 1 < shown)
+        {
+            button++;
+            PlayUiSound(UI_SOUND_MOVE);
+        }
+        view.focus = onAbout ? STORE_GAME_FOCUS_ABOUT : STORE_GAME_FOCUS_BUTTONS + kSlots[button];
+
+        PumpStoreArt();
+        UiHint hints[3];
+        int hintCount = 0;
+        const WCHAR *a = onAbout ? TrW(STR_STORE_ABOUT)
+                       : shown > 0 && !v.buttonDisabled[button] ? v.actionLabels[button] : NULL;
+        if (a != NULL)
+        {
+            hints[hintCount].button = UI_BUTTON_A;
+            hints[hintCount].label = a;
+            hints[hintCount++].shortLabel = NULL;
+        }
+        hints[hintCount].button = UI_BUTTON_B;
+        hints[hintCount].label = TrW(STR_BUTTON_BACK);
+        hints[hintCount++].shortLabel = NULL;
+        if (v.yLabel != NULL)
+        {
+            hints[hintCount].button = UI_BUTTON_Y;
+            hints[hintCount].label = v.yLabel;
+            hints[hintCount++].shortLabel = NULL;
+        }
+        RenderStoreGameFrame(view, hints, hintCount);
+        PaceFrame();
+    }
+    ResyncUiInput();
+    return chosen;
 }
 
 void ShowScreenshotsUI(unsigned long titleId, const int *screenshots, int count, int start)
@@ -25268,12 +25588,25 @@ static float QueueRowGap()
 
 static float QueueRecentTile()
 {
-    return S(92.0f);
+    return S(68.0f);
 }
 
 static float QueueRecentGap()
 {
-    return S(14.0f);
+    return S(12.0f);
+}
+
+// A job that isn't running - waiting, paused or over - is a slim row: its
+// name and percentage, and its status under them, so a long queue shows most
+// of itself. Only a running job has the full card, with its numbers and bar.
+static float QueueSlimRowHeight()
+{
+    return RS(68.0f);
+}
+
+static float QueueRowSpan(const QueueRowView &q)
+{
+    return q.slim ? QueueSlimRowHeight() : QueueRowHeight();
 }
 
 // The label, the tiles, their names and the air under them. Taken off the
@@ -25282,7 +25615,7 @@ static float QueueRecentGap()
 // in the height a single card wanted.
 static float QueueRecentBandH()
 {
-    return S(34.0f) + QueueRecentTile() + S(8.0f) + LineHeight(0.72f) * 1.2f + S(20.0f);
+    return S(30.0f) + QueueRecentTile() + S(6.0f) + LineHeight(0.72f) * 1.2f + S(14.0f);
 }
 
 static D3DCOLOR QueueStatusColor(QueueRowTone tone)
@@ -25328,24 +25661,72 @@ void RenderQueueFrame(QueuePageView &view, const UiHint *hints, int hintCount)
     const float noticeH = (notice != NULL) ? (LineHeight(0.8f) * 1.2f + S(22.0f)) : 0.0f;
     const float noticeGap = (notice != NULL) ? S(16.0f) : 0.0f;
 
-    const float bandH = (recentCount > 0) ? QueueRecentBandH() : 0.0f;
+    // Above the footer's hints, as Storage keeps to: with slim rows the list
+    // reaches the bottom of the screen, and the last row went under them.
+    const float listBottom = g_M.footerY - S(8.0f) < PageBottom() ? g_M.footerY - S(8.0f) : PageBottom();
+    const float gapH = QueueRowGap();
+
+    // The row of installs gives way while the cards need all the room: what
+    // is still going matters more than what's done. main.cpp keeps the focus
+    // off it while it's hidden (recentHidden).
+    float cardsH = -gapH;
+    for (int i = 0; i < count; ++i)
+        cardsH += QueueRowSpan(view.rows[i]);
+    const float bandFull = (recentCount > 0) ? QueueRecentBandH() : 0.0f;
+    const bool bandShown =
+        recentCount > 0 && (count == 0 || g_M.listY + noticeH + noticeGap + bandFull + cardsH <= listBottom);
+    view.recentHidden = recentCount > 0 && !bandShown;
+    const float bandH = bandShown ? bandFull : 0.0f;
     const float listTop = g_M.listY + noticeH + noticeGap + bandH;
-    const float listBottom = PageBottom();
+    const float listRoom = listBottom - listTop;
 
-    int visibleRows = (int)((listBottom - listTop + QueueRowGap()) / rowH);
-    if (visibleRows < 1) visibleRows = 1;
-
-    KeepSelectionVisible(count, visibleRows, view.selected, view.scroll);
+    // Rows of two heights: the selected one kept on screen, and no space left
+    // under the last while there are rows above to fill it.
+    if (view.selected > count - 1) view.selected = count - 1;
+    if (view.selected < 0) view.selected = 0;
+    if (view.scroll > view.selected) view.scroll = view.selected;
+    if (view.scroll < 0) view.scroll = 0;
+    for (;;)
+    {
+        float h = -gapH;
+        for (int i = view.scroll; i <= view.selected && i < count; ++i)
+            h += QueueRowSpan(view.rows[i]);
+        if (h <= listRoom || view.scroll >= view.selected)
+            break;
+        view.scroll++;
+    }
+    while (view.scroll > 0)
+    {
+        float h = -gapH;
+        for (int i = view.scroll - 1; i < count; ++i)
+            h += QueueRowSpan(view.rows[i]);
+        if (h > listRoom)
+            break;
+        view.scroll--;
+    }
     const int selected = view.selected;
     const int scrollOffset = view.scroll;
+
+    // Where each row on screen starts, and how many there are.
+    static float rowTop[64];
+    int visibleRows = 0;
+    float visibleH = -gapH;
+    for (int i = scrollOffset; i < count && visibleRows < 64; ++i)
+    {
+        const float span = QueueRowSpan(view.rows[i]);
+        if (visibleRows > 0 && visibleH + span > listRoom)
+            break;
+        rowTop[visibleRows++] = listTop + visibleH + gapH;
+        visibleH += span;
+    }
 
     // The row across the top: the focused tile kept on screen, a tile at a
     // time, as the Home page's recents are.
     const float recTile = QueueRecentTile();
     const float recGap = QueueRecentGap();
     const float bandTop = g_M.listY + noticeH + noticeGap;
-    const float recentY = bandTop + S(34.0f);
-    const float recentNameY = recentY + recTile + S(8.0f);
+    const float recentY = bandTop + S(30.0f);
+    const float recentNameY = recentY + recTile + S(6.0f);
 
     int recentAcross = (int)((g_M.contentW + recGap) / (recTile + recGap));
     if (recentAcross < 1) recentAcross = 1;
@@ -25387,7 +25768,7 @@ void RenderQueueFrame(QueuePageView &view, const UiHint *hints, int hintCount)
             if (tid != 0 && tid != INDIE_TITLE_ID && StoreCoverFor(tid) == NULL && wantCount < MAX_STORE_COVERS)
                 want[wantCount++] = tid;
         }
-        for (int i = 0; i < recentAcross && view.recentScroll + i < recentCount; ++i)
+        for (int i = 0; bandShown && i < recentAcross && view.recentScroll + i < recentCount; ++i)
         {
             const QueueRecentView &r = view.recents[view.recentScroll + i];
             const unsigned long tid = r.coverKey != 0 ? r.coverKey : r.titleId;
@@ -25416,12 +25797,13 @@ void RenderQueueFrame(QueuePageView &view, const UiHint *hints, int hintCount)
             break;
 
         const QueueRowView &q = view.rows[index];
-        const float y = listTop + row * rowH;
+        const float y = rowTop[row];
         const bool isSelected = (index == selected);
+        const float thisPlateH = QueueRowSpan(q) - gapH;
 
-        FillRound(g_M.contentX, y, plateW, plateH, g_M.radius, isSelected ? COL_SURFACE_HI : COL_SURFACE);
+        FillRound(g_M.contentX, y, plateW, thisPlateH, g_M.radius, isSelected ? COL_SURFACE_HI : COL_SURFACE);
         if (isSelected && view.focused && !view.recentFocused)
-            FocusRing(g_M.contentX, y, plateW, plateH, g_M.radius);
+            FocusRing(g_M.contentX, y, plateW, thisPlateH, g_M.radius);
 
         const bool inLibrary = (q.libraryIndex >= 0 && q.libraryIndex < gameCount);
         const Icon *icon = (icons != NULL && inLibrary) ? &icons[q.libraryIndex] : NULL;
@@ -25430,9 +25812,13 @@ void RenderQueueFrame(QueuePageView &view, const UiHint *hints, int hintCount)
         D3DTexture *boxArt = q.coverKey != 0 ? StoreCoverFor(q.coverKey) : NULL;
         if (boxArt == NULL)
             boxArt = (q.titleId == INDIE_TITLE_ID) ? IndieTile() : StoreCoverFor(q.titleId);
-        DrawCoverFlushLeft(boxArt, icon, coverX, y, coverSize, g_M.radius);
+        DrawCoverFlushLeft(boxArt, icon, coverX, y, q.slim ? thisPlateH : coverSize, g_M.radius);
 
-        if (q.showBar && q.stepCount > 1)
+        if (q.slim)
+        {
+            // No bar: the percentage beside the name says it.
+        }
+        else if (q.showBar && q.stepCount > 1)
         {
             // A segment a step, as the console's own update shows its
             // download, install and restart - each as wide as its share.
@@ -25470,9 +25856,9 @@ void RenderQueueFrame(QueuePageView &view, const UiHint *hints, int hintCount)
     }
 
     if (showScroll)
-        DrawScrollbar(listTop, visibleRows * rowH - QueueRowGap(), count, visibleRows, scrollOffset);
+        DrawScrollbar(listTop, visibleH, count, visibleRows, scrollOffset);
 
-    for (int i = 0; i < recentAcross; ++i)
+    for (int i = 0; bandShown && i < recentAcross; ++i)
     {
         const int item = view.recentScroll + i;
         if (item >= recentCount)
@@ -25552,7 +25938,41 @@ void RenderQueueFrame(QueuePageView &view, const UiHint *hints, int hintCount)
             break;
 
         const QueueRowView &q = view.rows[index];
-        const float y = listTop + row * rowH;
+        const float y = rowTop[row];
+
+        if (q.slim)
+        {
+            // The name, its percentage, and under them the status - after
+            // the game's name, for DLC and updates, whose title is a file.
+            const float slimText = coverX + (QueueRowSpan(q) - gapH) + S(16.0f);
+            const float nameY = y + S(7.0f);
+            const float statusY = nameY + LineHeight(0.85f) * 1.2f;
+            float nameRight = textRight;
+            if (q.fraction >= 0.0f && q.showBar)
+            {
+                const float fraction = (q.fraction > 1.0f) ? 1.0f : q.fraction;
+                char pct[16];
+                _snprintf(pct, sizeof(pct), "%d%%", (int)(fraction * 100.0f));
+                pct[sizeof(pct) - 1] = '\0';
+                Text(textRight, nameY, 0.85f, COL_TEXT2, pct, ATGFONT_RIGHT, 0.0f, true);
+                nameRight -= TextWidth(pct, 0.85f, true) + S(16.0f);
+            }
+            TextFit(slimText, nameY, 0.85f, COL_TEXT, q.title, nameRight - slimText, true);
+            float statusX = slimText;
+            if (q.gameName != NULL && q.gameName[0] != '\0')
+            {
+                char lead[160];
+                _snprintf(lead, sizeof(lead), "%s" MIDDOT, q.gameName);
+                lead[sizeof(lead) - 1] = '\0';
+                TextFit(statusX, statusY, 0.72f, COL_TEXT2, lead, (textRight - slimText) * 0.5f);
+                statusX += TextWidth(lead, 0.72f) + S(6.0f); // the dot's trailing space isn't measured
+                if (statusX > slimText + (textRight - slimText) * 0.5f + S(6.0f))
+                    statusX = slimText + (textRight - slimText) * 0.5f + S(6.0f);
+            }
+            TextFit(statusX, statusY, 0.72f, QueueStatusColor(q.tone), q.status, textRight - statusX, true);
+            continue;
+        }
+
         const float titleY = y + S(16.0f);
         const float lineY = titleY + LineHeight(0.95f) * 1.2f + S(4.0f);
 
@@ -25606,7 +26026,7 @@ void RenderQueueFrame(QueuePageView &view, const UiHint *hints, int hintCount)
                 q.status, textRight - textX, true);
     }
 
-    if (recentCount > 0)
+    if (bandShown)
     {
         // How many there are, beside the label, so the ones off the end of
         // the row are accounted for - it scrolls sideways and a bar under

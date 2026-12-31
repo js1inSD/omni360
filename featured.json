@@ -78,13 +78,13 @@
   ],
   "homebrew": [
     {
-      "name": "XenonNow",
-      "author": "PrincessGhostface",
-      "repo": "PrincessGhostface/XenonNow",
-      "asset": ".zip",
-      "folder": "XenonNow",
+      "name": "AnyLink 360",
+      "author": "Tupapa2712",
+      "repo": "Tupapa2712/AnyLink360",
+      "asset": "-omni360.zip",
+      "folder": "AnyLink 360 Manager",
       "kind": "app",
-      "description": "Cloud gaming on the Xbox 360: an unofficial GeForce NOW client. Sign in with your phone, pick from your library and the catalog, and stream your PC games to the console with sound and your controller.\n\nNeeds your own GeForce NOW account. Not made or approved by NVIDIA, whose terms don't allow unofficial clients, so its maker suggests a spare account. A wired connection works best."
+      "description": "Modern controllers, headsets, keyboards, mice and network adapters on a modded Xbox 360: PlayStation, Xbox One, Switch and other controllers by cable, Bluetooth or receiver, Bluetooth or USB audio, guitars and drums, and wired or Wi-Fi network adapters. Bluetooth needs a USB Bluetooth adapter.\n\nOpen AnyLink 360 Manager and choose Install to add the plugin, which loads when the console starts. Back up launch.ini first: if the console doesn't start properly, remove the AnyLink360 line from it on a PC."
     },
     {
       "name": "Tube360",
@@ -96,13 +96,31 @@
       "description": "YouTube on the Xbox 360, with no PC needed: your own account, live streams, 720p at 60 fps, and sound through a Google Nest. It updates itself from its own Settings.\n\nIt sends crash reports to its maker unless you turn them off in its Settings."
     },
     {
+      "name": "Replay 360 Ultra",
+      "author": "samueljoseramosgomez",
+      "repo": "samueljoseramosgomez/tube360-ultra",
+      "asset": ".zip",
+      "folder": "Replay360",
+      "kind": "app",
+      "description": "Videos, Shorts, live streams and music on the Xbox 360, with no PC needed, plus a player for the songs on your own drives, and levels, achievements and friends. An unofficial community version based on Tube360 by Pedro Henrique Quadro (Revive360). It updates itself from its own Settings.\n\nSigning in is optional. It sends error reports and an anonymous usage count to its maker unless you turn them off in its Settings. If you use Progress, your display name is public in its rankings."
+    },
+    {
       "name": "Blue360",
       "author": "sebastian09781",
       "repo": "sebastian09781/Blue360",
-      "asset": "-omni360.zip",
+      "asset": ".zip",
       "folder": "Blue360",
       "kind": "app",
       "description": "Bluetooth controllers, A2DP wireless audio, and background MP3 playback for RGH, JTAG, and ABadAvatar Xbox 360 consoles. Pair up to 4 modern controllers (Xbox One/Series BLE, DualShock 3/4, DualSense, Switch Pro) and wireless headphones controlled right from the Xbox Guide.\n\nRequires DashLaunch and a USB Bluetooth dongle (CSR8510 A10 recommended). Installs its DashLaunch plugin from the app.\n\nIn beta: it can freeze the console, so turn controllers off before unplugging the dongle."
+    },
+    {
+      "name": "XenonNow",
+      "author": "PrincessGhostface",
+      "repo": "PrincessGhostface/XenonNow",
+      "asset": ".zip",
+      "folder": "XenonNow",
+      "kind": "app",
+      "description": "Cloud gaming on the Xbox 360: an unofficial GeForce NOW client. Sign in with your phone, pick from your library and the catalog, and stream your PC games to the console with sound and your controller.\n\nNeeds your own GeForce NOW account. Not made or approved by NVIDIA, whose terms don't allow unofficial clients, so its maker suggests a spare account. A wired connection works best."
     },
     {
       "name": "Stremio360",
@@ -434,6 +452,361 @@
           "save_as": "roms\\vf.zip",
           "size": 14256713,
           "zip_size": 14256713
+        }
+      ]
+    },
+    {
+      "name": "Scud Race",
+      "author": "wanszai",
+      "repo": "wanszai/Scud-Race",
+      "asset": "-X360.zip",
+      "unpack": "ScudRace",
+      "folder": "Scud Race",
+      "description": "Scud Race (Sega Super GT), the 1996 Model 3 arcade game, from its decompilation, running natively on the Xbox 360 in HD, with System Link and online races against PC and Xbox Series X players.\n\nPut your own MP3s in a Music folder in its folder to change the music.",
+      "game": {
+        "name": "Scud Race (arcade)",
+        "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/scud.zip",
+        "take": ".zip",
+        "save_as": "scud.zip",
+        "size": 63211364,
+        "zip_size": 63211364
+      }
+    },
+    {
+      "name": "Daytona USA 2: Power Edition",
+      "author": "wanszai",
+      "repo": "wanszai/DaytonaUSA2",
+      "asset": "-X360.zip",
+      "unpack": "DaytonaUSA2",
+      "folder": "Daytona USA 2",
+      "description": "Daytona USA 2: Power Edition, the 1998 Model 3 arcade game, from its decompilation, running natively on the Xbox 360 in HD, with System Link and online races against PC and Xbox Series X players.",
+      "game": {
+        "name": "Daytona USA 2: Power Edition (arcade)",
+        "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/dayto2pe.zip",
+        "take": ".zip",
+        "save_as": "dayto2pe.zip",
+        "size": 89095305,
+        "zip_size": 89095305
+      }
+    },
+    {
+      "name": "Virtua Racing",
+      "author": "wanszai",
+      "repo": "wanszai/Virtua-Racing---Xbox360",
+      "asset": "XBOX360-*.zip",
+      "unpack": "VirtuaRacing",
+      "folder": "Virtua Racing",
+      "description": "Virtua Racing, the 1992 Model 1 arcade game, on the Xbox 360 at 60 FPS in widescreen HD, through an emulator of its board made for it, with rumble and a racing wheel's force feedback.",
+      "game": [
+        {
+          "name": "Virtua Racing (arcade)",
+          "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/vr.zip",
+          "take": ".zip",
+          "save_as": "roms\\vr.zip",
+          "size": 9774991,
+          "zip_size": 9774991
+        }
+      ]
+    },
+    {
+      "name": "Ridge Racer Collection",
+      "author": "wanszai",
+      "repo": "wanszai/Ridge-Racer-Collection",
+      "asset": "RidgeRacerCollectionX360_*.zip",
+      "unpack": "RidgeRacerCollection",
+      "folder": "Ridge Racer Collection",
+      "description": "Ridge Racer, Ridge Racer 2 and Rave Racer, Namco's System 22 arcade games, on the Xbox 360 through an emulator of the board made for them, with up to eight players online in Ridge Racer 2 and Rave Racer, against PC and Xbox Series X players too.",
+      "game": [
+        {
+          "name": "Ridge Racer, Ridge Racer 2 and Rave Racer (arcade, World)",
+          "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/ridgerac.zip",
+          "take": ".zip",
+          "save_as": "roms\\ridgerac.zip",
+          "size": 7216535,
+          "zip_size": 7216535
+        },
+        {
+          "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/ridgeracb.zip",
+          "take": ".zip",
+          "save_as": "roms\\ridgeracb.zip",
+          "size": 7216574,
+          "zip_size": 7216574
+        },
+        {
+          "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/ridgera2.zip",
+          "take": ".zip",
+          "save_as": "roms\\ridgera2.zip",
+          "size": 7586082,
+          "zip_size": 7586082
+        },
+        {
+          "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/raverace.zip",
+          "take": ".zip",
+          "save_as": "roms\\raverace.zip",
+          "size": 14115341,
+          "zip_size": 14115341
+        },
+        {
+          "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/namcoc71.zip",
+          "take": ".zip",
+          "save_as": "roms\\namcoc71.zip",
+          "size": 2756,
+          "zip_size": 2756
+        },
+        {
+          "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/namcoc74.zip",
+          "take": ".zip",
+          "save_as": "roms\\namcoc74.zip",
+          "size": 6936,
+          "zip_size": 6936
+        }
+      ]
+    },
+    {
+      "name": "Dirt Dash",
+      "author": "wanszai",
+      "repo": "wanszai/Dirt-Dash-XBOX-360-Releases",
+      "asset": ".zip",
+      "unpack": "DirtDash",
+      "folder": "Dirt Dash",
+      "description": "Dirt Dash, Namco's 1995 System 22 rally arcade game, on the Xbox 360 at full speed in widescreen HD, through an emulator of the board made for it. One player: the game has no multiplayer.",
+      "game": [
+        {
+          "name": "Dirt Dash (arcade)",
+          "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/dirtdash.zip",
+          "take": ".zip",
+          "save_as": "roms\\dirtdash.zip",
+          "size": 17266932,
+          "zip_size": 17266932
+        },
+        {
+          "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/namcoc71.zip",
+          "take": ".zip",
+          "save_as": "roms\\namcoc71.zip",
+          "size": 2756,
+          "zip_size": 2756
+        }
+      ]
+    },
+    {
+      "name": "Driver 2",
+      "author": "Dh0mp5eur",
+      "repo": "Dh0mp5eur/REDRIVER2-X360",
+      "asset": ".zip",
+      "unpack": "Driver2",
+      "folder": "Driver 2",
+      "description": "Driver 2, the 2000 PlayStation game, from REDRIVER2's reverse-engineered source, running natively on the Xbox 360.\n\nOn its first start it makes the game's files from the two discs, which took a minute and a half on its maker's console, then deletes the discs. It needs about 2.3 GB free for that, and about 1 GB after.",
+      "game": {
+        "name": "Driver 2 (USA) (v1.1), both discs",
+        "url": "https://archive.org/download/Driver2-LivBs/PSX/Driver%202%20-%20The%20Wheelman%20Is%20Back%20%28USA%29.zip",
+        "take": ".bin",
+        "zip_size": 847298079
+      }
+    },
+    {
+      "name": "Grand Theft Auto: Vice City Stories",
+      "author": "Sebastian007bennyS",
+      "repo": "Sebastian007bennyS/VCS360",
+      "asset": "-BETA.zip",
+      "unpack": "VCS360-BETA",
+      "folder": "Grand Theft Auto - Vice City Stories",
+      "description": "Grand Theft Auto: Vice City Stories, the 2007 PlayStation 2 game, recompiled to run natively on the Xbox 360. A beta.\n\nOn its first start, open Updates and choose Check now, then Install, which takes several minutes: it needs the network and the right time on the console. Then choose Play. Back + Start in the game goes back to its launcher.",
+      "game": {
+        "name": "Grand Theft Auto: Vice City Stories (USA) (SLUS-21590)",
+        "url": "https://archive.org/download/gta-vcs/GTA_VCS.iso",
+        "take": ".iso",
+        "save_as": "vcs.iso",
+        "size": 4149182464,
+        "zip_size": 4149182464
+      }
+    },
+    {
+      "name": "Super Smash Bros. Melee",
+      "author": "codepdbh",
+      "repo": "codepdbh/melee360",
+      "asset": "-xbox360.zip",
+      "unpack": "MELEE360",
+      "folder": "Super Smash Bros. Melee",
+      "description": "Super Smash Bros. Melee, the 2001 GameCube game, from its rebuilt source, running natively on the Xbox 360 at 1280x720, with its own menus, music and up to four players. An early alpha: VS works, while Classic and Adventure are still being finished.",
+      "game": {
+        "name": "Super Smash Bros. Melee (USA) (v1.02) (GALE01)",
+        "url": "https://archive.org/download/gale-01/GALE01.iso",
+        "take": ".iso",
+        "save_as": "melee.iso",
+        "size": 1459978240,
+        "crc": "5365C84B",
+        "zip_size": 1459978240
+      }
+    },
+    {
+      "name": "Among Us",
+      "author": "DaveRB96",
+      "repo": "DaveRB96/AmongUs360",
+      "asset": ".zip",
+      "unpack": "AmongUs360*",
+      "folder": "Among Us",
+      "description": "Among Us on the Xbox 360: a full port of the game, made almost entirely by hand. A beta."
+    },
+    {
+      "name": "Flappy Bird",
+      "author": "joojoooo",
+      "repo": "joojoooo/FlappyBird",
+      "asset": ".zip",
+      "unpack": "FlappyBird",
+      "folder": "Flappy Bird",
+      "description": "Flappy Bird, made in Unity for the Xbox 360 with the original's Android sprites, gravity, jumps and pipe spacing. A second controller adds a second bird."
+    },
+    {
+      "name": "Mombo Quest (demo)",
+      "author": "gitubkkaa-lab",
+      "repo": "gitubkkaa-lab/Super-Mombo-Quest-360",
+      "asset": "MomboQuest.zip",
+      "unpack": "MomboQuest",
+      "xex": "mombo.xex",
+      "folder": "Mombo Quest",
+      "description": "Mombo Quest, the Unity platformer, rewritten in C++ for the Xbox 360 from its open-source project: the menu, the tutorial, the village and the Monster Trail up to its boss. A demo."
+    },
+    {
+      "name": "Red Ball",
+      "author": "gitubkkaa-lab",
+      "repo": "gitubkkaa-lab/RedBall360DefinitiveEdition",
+      "asset": ".zip",
+      "unpack": "RedBall360",
+      "folder": "Red Ball",
+      "description": "Red Ball 1, 2 and 3, the Flash platformers, rebuilt for the Xbox 360 behind one launcher that leads from each game to the next. Red Ball 4 is to come."
+    },
+    {
+      "name": "360Sweeper",
+      "author": "XenonWojtan",
+      "repo": "XenonWojtan/360sweeper",
+      "asset": ".zip",
+      "unpack": "00080000",
+      "xex": "360sweeper.xex",
+      "folder": "360Sweeper",
+      "description": "Minesweeper for the Xbox 360, written in C++: Beginner, Intermediate, Expert and custom boards, statistics, remappable controls, texture packs and a built-in tutorial."
+    },
+    {
+      "name": "Sonic Robo Blast 2",
+      "author": "friendly-neighbor-92",
+      "repo": "friendly-neighbor-92/SRB2-Xbox360",
+      "asset": "SRB2-360-*.zip",
+      "unpack": "SRB2-360",
+      "xex": "SRB2-Xbox360.xex",
+      "folder": "Sonic Robo Blast 2",
+      "description": "Sonic Robo Blast 2, the free 3D Sonic fan game, on the Xbox 360 with its game data and music. Its maker calls it an experimental port."
+    },
+    {
+      "name": "360rdle",
+      "author": "radmanplays",
+      "repo": "radmanplays/360rdle",
+      "asset": "360rdle.xex",
+      "folder": "360rdle",
+      "description": "A Wordle clone for the Xbox 360, made with xsdk: guess the five-letter word in six tries."
+    },
+    {
+      "name": "OpenWheels (Happy Wheels)",
+      "author": "radmanplays",
+      "repo": "radmanplays/OpenWheels",
+      "asset": "Openwheels-Xbox360-Packaged.zip",
+      "unpack": "Openwheels-360",
+      "xex": "OpenWheelsXboxGame.xex",
+      "folder": "OpenWheels",
+      "description": "OpenWheels, officialmelon's C++ remake of the mobile Happy Wheels, on the Xbox 360: the campaign's levels and characters, and online levels from the browser game. It comes with the game's files. Some menus stutter as they load, and some online levels don't load."
+    },
+    {
+      "name": "WiiDash 360 (Geometry Dash)",
+      "author": "friendly-neighbor-92",
+      "repo": "friendly-neighbor-92/wiidash360",
+      "asset": "wiidash360.zip",
+      "xex": "wiidash360.xex",
+      "folder": "WiiDash 360",
+      "description": "WiiDash, a Geometry Dash remake for the Wii, carried over to the Xbox 360 by translating its code. It comes with its levels and pictures. Its maker calls it rough and untested, so expect problems."
+    },
+    {
+      "name": "Plants vs. Zombies 2",
+      "author": "Sr-Davenson",
+      "repo": "Sr-Davenson/PVZ2_XBOX_360",
+      "files": ["data.pak", "textures.pak", "audio.pak", "default.xex"],
+      "folder": "Plants vs Zombies 2",
+      "description": "Plants vs. Zombies 2 on the Xbox 360, a fan port on an engine of its own: the Player's House and 11 worlds, over 200 plants, the Zen Garden, local co-op for two, and Versus on one console or over System Link. Still in development, so some zombies and events are missing."
+    },
+    {
+      "name": "Sonic 3 A.I.R.",
+      "author": "MDashK",
+      "repo": "MDashK/sonic3air-xbox360",
+      "asset": "sonic3air_xbox360_*.zip",
+      "unpack": "Sonic 3 AIR",
+      "folder": "Sonic 3 AIR",
+      "description": "Sonic 3 A.I.R. (Angel Island Revisited), Eukaryot's widescreen remaster of Sonic 3 & Knuckles, on the Xbox 360.",
+      "game": [
+        {
+          "name": "Sonic & Knuckles + Sonic 3 (the Steam release's ROM)",
+          "url": "https://archive.org/download/sonic-knuckles-w-sonic-3_202607/Sonic_Knuckles_wSonic3.bin",
+          "take": ".bin",
+          "save_as": "Sonic_Knuckles_wSonic3.bin",
+          "size": 4194304,
+          "crc": "0C06AA82",
+          "zip_size": 4194304
+        }
+      ]
+    },
+    {
+      "name": "Ace Driver Collection",
+      "author": "wanszai",
+      "repo": "wanszai/Ace-Driver-Collection-X360-Releases",
+      "asset": "AceDriverCollection.zip",
+      "unpack": "AceDriverCollection",
+      "folder": "Ace Driver Collection",
+      "description": "Namco's System 22 racers Ace Driver: Racing Evolution and Ace Driver: Victory Lap, in an arcade emulator made for the Xbox 360: full speed in HD, native 16:9, filters and scanlines.",
+      "game": [
+        {
+          "name": "Ace Driver and Ace Driver: Victory Lap (arcade, World)",
+          "url": "https://archive.org/download/mame-0.205-roms-merged/acedrvrw.zip",
+          "take": ".zip",
+          "save_as": "roms\\acedrvrw.zip",
+          "size": 7782822,
+          "zip_size": 7782822
+        },
+        {
+          "url": "https://archive.org/download/mame-0.205-roms-merged/victlapw.zip",
+          "take": ".zip",
+          "save_as": "roms\\victlapw.zip",
+          "size": 12686408,
+          "zip_size": 12686408
+        },
+        {
+          "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/namcoc71.zip",
+          "take": ".zip",
+          "save_as": "roms\\namcoc71.zip",
+          "size": 2756,
+          "zip_size": 2756
+        },
+        {
+          "url": "https://archive.org/download/mame-roms-non-merged/MAME%20ROMs%20%28non-merged%29/namcoc74.zip",
+          "take": ".zip",
+          "save_as": "roms\\namcoc74.zip",
+          "size": 6936,
+          "zip_size": 6936
+        }
+      ]
+    },
+    {
+      "name": "Armed Police Batrider",
+      "author": "PaulAtreides67",
+      "repo": "PaulAtreides67/batrider360",
+      "asset": "batrider360_*.zip",
+      "unpack": "batrider360_*",
+      "xex": "batrider360.xex",
+      "folder": "Armed Police Batrider",
+      "description": "Raizing's 1998 arcade shooter Armed Police Batrider, plus the CHASE! romhack, with a training mode, save states, replays, info panels, the official website and the manual.",
+      "game": [
+        {
+          "name": "Armed Police Batrider (arcade, MAME 0.205 merged set)",
+          "url": "https://archive.org/download/mame-0.205-roms-merged/batrider.zip",
+          "take": ".zip",
+          "save_as": "batrider.zip",
+          "size": 9709097,
+          "zip_size": 9709097
         }
       ]
     }

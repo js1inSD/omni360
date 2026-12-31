@@ -74,6 +74,12 @@ bool PcHelperIsPaired();
 bool PcHelperUrl(char *url, unsigned int urlSize, char *token, unsigned int tokenSize,
                  char *name, unsigned int nameSize);
 
+// True for the first seconds after StartPcHelperListener, while a paired
+// helper that's turned on hasn't been heard yet. What was left in the Queue
+// starts straight away, and without waiting for this it went to archive.org
+// for a game the PC had fetched while the console was off (2026-12-30).
+bool PcHelperStillLooking();
+
 // Pairing is a request the user allows on the PC. RequestPair asks the helper
 // heard most recently and gets a request id and the 4-digit code both screens
 // show. WaitPair then waits up to about 20 seconds for the answer:
@@ -121,6 +127,14 @@ int PcHelperFetchQueue(char *json, unsigned int jsonSize);
 // Returns at once, on a thread of its own; does nothing when no helper is
 // paired and running.
 void PcHelperGameDone(const char *item, const char *file);
+
+// Local games prepared on the helper's page (an ISO converted to GOD, or a
+// GOD / folder / XBLA package). New endpoints: an older helper answers 404
+// and this console leaves them alone; an older console never asks.
+int PcHelperFetchLocalQueue(char *json, unsigned int jsonSize);
+int PcHelperFetchLocalFiles(const char *id, int offset, int limit, char *json, unsigned int jsonSize);
+void PcHelperLocalDone(const char *id);
+bool PcHelperLocalFileUrl(const char *id, const char *relPath, char *url, unsigned int urlSize);
 
 // Asks the PC to fetch item/file into its cache now, ahead of the console
 // reaching it - a download queued behind another, or started later, so even

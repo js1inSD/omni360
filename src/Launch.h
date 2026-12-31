@@ -20,6 +20,9 @@ void LaunchInstalledGame(const InstalledGame &game);
 // package (XeXMenu is one), started as a library game's would be.
 void LaunchApp(const char *path);
 
+// Whether path is on a drive the loader can be given: Hdd1 or a USB drive.
+bool CanLaunchFrom(const char *path);
+
 // The game disc in the drive - default.xex, or an Original Xbox disc's
 // default.xbe - as the dashboard starts one.
 // asDisc boots it through the console's loader, as the dashboard does - which
@@ -129,6 +132,14 @@ enum GuidePluginResult
     GUIDE_PLUGIN_FAILED
 };
 GuidePluginResult LoadGuidePlugin(bool guide = true);
+
+// After an update of Omni360's: true when the plugin loaded is still the old
+// version's (issue #187), as it is until the console is turned off, and
+// version - this one - hasn't said so yet. LoadGuidePlugin doesn't write the
+// file while a plugin is loaded, so a file that isn't the plugin inside this
+// XEX is the old one's. Then GuidePluginPowerOffSaid, once it's been said.
+bool GuidePluginNeedsPowerOff(const char *version);
+void GuidePluginPowerOffSaid(const char *version);
 
 // Loads a system module - a plugin or a trainer - through DashLaunch's
 // StartSysModule, given its device path (\Device\Harddisk0\...). False

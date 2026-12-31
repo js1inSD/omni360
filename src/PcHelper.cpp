@@ -13,6 +13,7 @@
 
 #define HELPER_PORT        36060
 #define HELPER_FRESH_MS    15000 // it announces every 3 seconds
+#define HELPER_LOOK_MS     15000 // how long after startup it's worth waiting for
 #define XBOX_SO_BYPASS_SECURITY 0x5801
 
 // What this console and the helper say to each other - helper/version.go's
@@ -55,6 +56,8 @@ static void CopyOut(char *out, unsigned int outSize, const char *from)
     strncpy(out, from, outSize - 1);
     out[outSize - 1] = '\0';
 }
+
+static DWORD g_listeningSince = 0; // 0 until StartPcHelperListener
 
 static bool FreshLocked() { return g_heardEver && GetTickCount() - g_heardAt <= HELPER_FRESH_MS; }
 
@@ -452,6 +455,7 @@ bool PcHelperKnownUrl(char *url, unsigned int urlSize)
 void StartPcHelperListener()
 {
     EnsureLock();
+    g_listeningSince = GetTickCount();
     HANDLE h = CreateThread(NULL, 0, ListenEntry, NULL, 0, NULL);
     // The housekeeping core, clear of the UI's core 0.
     if (h != NULL)
@@ -812,6 +816,119 @@ static DWORD WINAPI DoneEntry(LPVOID param)
     return 0;
 }
 
+int PcHelperFetchLocalQueue(char *json, unsigned int jsonSize)
+{
+    if (json == NULL || jsonSize == 0)
+        return 0;
+    json[0] = '\0';
+
+    char base[64], token[64];
+    if (!PcHelperUrl(base, sizeof(base), token, sizeof(token), NULL, 0))
+        return 0;
+
+    char url[160];
+    _snprintf(url, sizeof(url), "%s/pc/local/queue?t=%s", base, token);
+    url[sizeof(url) - 1] = '\0';
+    unsigned long long len = 0;
+    const int status = HttpGetPlain(url, NULL, json, jsonSize - 1, &len);
+    if (status == 200)
+        json[len < jsonSize ? len : jsonSize - 1] = '\0';
+    else
+        json[0] = '\0';
+    return status;
+}
+
+int PcHelperFetchLocalFiles(const char *id, int offset, int limit, char *json, unsigned int jsonSize)
+{
+    if (id == NULL || id[0] == '\0' || json == NULL || jsonSize == 0)
+        return 0;
+    json[0] = '\0';
+
+    char base[64], token[64];
+    if (!PcHelperUrl(base, sizeof(base), token, sizeof(token), NULL, 0))
+        return 0;
+
+    char encId[80];
+    if (!UrlEncodeFormValue(id, encId, sizeof(encId)))
+        return 0;
+
+    char url[256];
+    const int n = _snprintf(url, sizeof(url), "%s/pc/local/files?id=%s&offset=%d&limit=%d&t=%s",
+                            base, encId, offset, limit, token);
+    if (n < 0 || n >= (int)sizeof(url))
+        return 0;
+    unsigned long long len = 0;
+    const int status = HttpGetPlain(url, NULL, json, jsonSize - 1, &len);
+    if (status == 200)
+        json[len < jsonSize ? len : jsonSize - 1] = '\0';
+    else
+        json[0] = '\0';
+    return status;
+}
+
+void PcHelperLocalDone(const char *id)
+{
+    if (id == NULL || id[0] == '\0')
+        return;
+    char base[64], token[64];
+    if (!PcHelperUrl(base, sizeof(base), token, sizeof(token), NULL, 0))
+        return;
+
+    char encId[80];
+    if (!UrlEncodeFormValue(id, encId, sizeof(encId)))
+        return;
+
+    char url[200];
+    const int n = _snprintf(url, sizeof(url), "%s/pc/local/done?id=%s&t=%s", base, encId, token);
+    if (n < 0 || n >= (int)sizeof(url))
+        return;
+    char reply[64];
+    unsigned long long len = 0;
+    HttpGetPlain(url, NULL, reply, sizeof(reply) - 1, &len);
+}
+
+static bool UrlEncodePathKeepSlash(const char *src, char *dst, unsigned int dstSize)
+{
+    unsigned int at = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p != '\0'; ++p)
+    {
+        const unsigned char c = *p;
+        const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                          c == '-' || c == '_' || c == '.' || c == '/';
+        if (safe)
+        {
+            if (at + 1 >= dstSize)
+                return false;
+            dst[at++] = (char)c;
+        }
+        else
+        {
+            if (at + 3 >= dstSize)
+                return false;
+            static const char *hex = "0123456789ABCDEF";
+            dst[at++] = '%';
+            dst[at++] = hex[c >> 4];
+            dst[at++] = hex[c & 15];
+        }
+    }
+    dst[at] = '\0';
+    return true;
+}
+
+bool PcHelperLocalFileUrl(const char *id, const char *relPath, char *url, unsigned int urlSize)
+{
+    if (id == NULL || relPath == NULL || url == NULL || urlSize == 0)
+        return false;
+    char base[64], token[64];
+    if (!PcHelperUrl(base, sizeof(base), token, sizeof(token), NULL, 0))
+        return false;
+    char encId[80], encPath[800];
+    if (!UrlEncodeFormValue(id, encId, sizeof(encId)) || !UrlEncodePathKeepSlash(relPath, encPath, sizeof(encPath)))
+        return false;
+    const int n = _snprintf(url, urlSize, "%s/pc/local/file/%s/%s?t=%s", base, encId, encPath, token);
+    return n > 0 && n < (int)urlSize;
+}
+
 void PcHelperGameDone(const char *item, const char *file)
 {
     if (item == NULL || file == NULL || item[0] == '\0' || file[0] == '\0')
@@ -904,6 +1021,16 @@ void PcHelperPrefetch(const char *item, const char *file, const char *auth)
         free(job);
     else
         CloseHandle(h);
+}
+
+bool PcHelperStillLooking()
+{
+    EnsureLock();
+    EnterCriticalSection(&g_helperLock);
+    const bool looking = g_enabled && g_pairedToken[0] != '\0' && !FreshLocked() && g_listeningSince != 0 &&
+                         GetTickCount() - g_listeningSince < HELPER_LOOK_MS;
+    LeaveCriticalSection(&g_helperLock);
+    return looking;
 }
 
 // --- What the PC has fetched ahead, for the Queue's waiting rows ---------

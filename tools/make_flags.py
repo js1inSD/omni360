@@ -19,6 +19,9 @@ Arabic's isn't a country's: it's the letter ain (ع) in white on green, drawn
 from Omni360's own Arabic font (Media/Fonts, OFL), since Arabic is spoken
 across many countries and no one flag stands for it.
 
+Kurdish Sorani's ("ku") is the Kurdistan flag: red, white and green, with
+the gold sun of 21 rays.
+
 Each is drawn at 8x and box-filtered down, so edges are antialiased, with
 rounded corners baked into the alpha. Cells are 64x48 (4:3); the atlas is
 512x256, inside the console PNG decoder's 512px limit.
@@ -169,6 +172,14 @@ def flag_se(d):
     d.rectangle([0, H / 2 - t / 2, W, H / 2 + t / 2], fill="#FECC00")
 
 
+def flag_dk(d):
+    # Dannebrog: the white cross is 4 of the flag's 28 rows, set to the left.
+    d.rectangle([0, 0, W, H], fill="#C8102E")
+    t = H * 4 / 28.0
+    d.rectangle([W * 0.34, 0, W * 0.34 + t, H], fill="#FFFFFF")
+    d.rectangle([0, H / 2 - t / 2, W, H / 2 + t / 2], fill="#FFFFFF")
+
+
 def flag_jp(d):
     d.rectangle([0, 0, W, H], fill="#FFFFFF")
     disc(d, W / 2, H / 2, H * 0.3, "#BC002D")
@@ -217,12 +228,18 @@ def flag_ar(d):
     d.text(((W - (r - l)) / 2 - l, (H - (b - t)) / 2 - t), "\u0639", font=font, fill="#FFFFFF")
 
 
+def flag_ku(d):
+    hstripes(d, ["#ED2024", "#FFFFFF", "#278E43"])
+    star(d, W / 2, H / 2, H * 0.27, "#FEBD11", points=21, inner=0.62)
+    disc(d, W / 2, H / 2, H * 0.135, "#FEBD11")
+
+
 FLAGS = [
     ("us", flag_us), ("ca", flag_ca), ("gb", flag_gb), ("de", flag_de), ("es", flag_es),
     ("fr", flag_fr), ("it", flag_it), ("pl", flag_pl), ("br", flag_br), ("pt", flag_pt),
     ("mx", flag_mx), ("nl", flag_nl), ("ru", flag_ru), ("se", flag_se), ("jp", flag_jp),
     ("tr", flag_tr), ("cn", flag_cn), ("kr", flag_kr), ("tw", flag_tw), ("hu", flag_hu),
-    ("ar", flag_ar),
+    ("ar", flag_ar), ("ku", flag_ku), ("dk", flag_dk),
 ]
 
 

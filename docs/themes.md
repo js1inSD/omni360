@@ -24,6 +24,19 @@ the QR code with your phone (or open the address on a PC) to get its zip,
 then submit it to the Theme Store from there. See
 [theme-store.md](theme-store.md) for how submissions are checked.
 
+## Each profile's own look
+
+Each Xbox profile keeps its own look: the theme in use, its colours, Home's layout from **Edit Home**, the fonts, the sounds and Home's wallpaper. Pick a theme or change Home while you're signed in, and it's yours alone. When someone else signs in, through **Profile → Switch profile**, **Who's playing today?** or the Guide, Home changes to their look within a moment, with no restart. Signed back in, your own look returns, after a restart of Omni360 too.
+
+The look belongs to whoever is signed in on the first controller, the same profile Home's profile picture shows. With nobody signed in, Omni360 uses the console's own look, as it always has. A profile Omni360 hasn't seen before starts with a copy of that look and its wallpaper, so nothing changes until they change it.
+
+Shared by everyone:
+
+- The themes themselves. A theme one person installs is in everyone's list, but it's only in use for whoever picks it.
+- Your games folders, what Home's row shows, what **B** on Home does, and every other setting that isn't part of the look.
+
+Each profile's look is kept in `settings.txt` as `profile-look-<profile ID>:` lines, and its wallpaper in `Wallpapers\Profiles\<profile ID>\`. Keep both when you back up Omni360's folder. The files in `Wallpapers\` itself are the look's wallpaper with nobody signed in. Older versions of Omni360 ignore the profile lines and use the console's own look.
+
 ## The folder
 
 ```
@@ -608,7 +621,9 @@ kind of game (**Homebrew** takes in the Homebrew page's apps too), the
 `ports`), your
 **Favourites**, or one of your collections (**Y → Add to collection** on a
 game; `collection-3` in `settings.txt`, by the collection's number, and
-**All games** again if it's deleted); a theme from before with `home-view: all` reads its **All
+**All games** again if it's deleted). **All games** by **Played lately** takes in the ports you've played
+too, in among the games; **Games and apps** by **Played lately** has every app by when you last
+started it. A theme from before with `home-view: all` reads its **All
 games** carousels as **Games and apps**. **Presets** has a small **A**: step
 to one, then press **A** to put it on. In Edit Home, move to a carousel
 with the D-pad to pick it, and **X** moves it. With nothing more that way

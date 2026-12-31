@@ -17,7 +17,9 @@ DESCRIPTION : Downloads a Redump game's zip from archive.org and installs it as
 #include "PcHelper.h"
 #include "XboxTLS.h"       // XboxTLS_SetThreadIoTimeout
 #include "StoreArt.h"      // FetchTitleIcon
-#include "ServiceCheck.h"  // ReportConnectionRate: whose fault a slow one is
+#include "StoreCatalog.h"  // StoreUnpackedSize
+#include "ServiceCheck.h"  // ReportDownloadRate: whose fault a slow one is
+#include "TransferMeter.h" // the speed and time left on the Queue
 #include "ConsoleModel.h"  // OnWifiNow: a longer stall timeout there
 #include "parsing.h"       // UrlEncodeFormValue
 #include "OutputConsole.h"
@@ -33,27 +35,27 @@ DESCRIPTION : Downloads a Redump game's zip from archive.org and installs it as
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <memory>
 #include <string>
 
 #define PIECE_SIZE        (32ULL * 1024 * 1024)
-// archive.org's storage servers give a connection its own share - about
-// 1.3 MB/s each on a slow one, the same to a PC as to this console, and the
-// 255 KB receive buffer caps a fast one near 4 - and the shares add up: a PC
-// with this console's buffer got 2.6 MB/s on two, 5.4 on four and 8.2 on
-// six, from the server a download here was getting 2.8 from. So the number
-// of connections looks like the one lever on speed there is - from a PC.
-// On the console it isn't: four were tried, and each got half what two do
-// (0.5-1.0 MB/s against 1.3-1.7), the total stayed where it was, a
-// connection went silent every 40 seconds instead of every few minutes, and
-// archive.org answered some of the extra ones with 502s.
-#define CONNECTIONS       2
+// Straight from archive.org: eight, each with a receive buffer sized for the
+// distance (ArchiveWindowKB, downloadFile.h, has the measurements). It was
+// two, then three, with the full 255 KB each. Four of those had been slower
+// than two, which read as archive.org minding the extra connections; it was
+// the 255 KB, more on its way in all than the line to the console could hold.
+#define CONNECTIONS       ARCHIVE_CONNECTIONS
+// What waits in memory for the drive, for each of them. With the file's own
+// 4 MB buffer, eight take about what three did at 8 MB.
+#define DRIVE_QUEUE_MB    3
 // Through the PC helper: plain HTTP on the LAN, no decryption, and the
 // helper's own connections to archive.org feeding it. A third gets closer
 // to the 100 Mbit port's ~11 MB/s than two (~7 typical) - better on
 // hardware, 2026-11-15.
 #define HELPER_CONNECTIONS 3
-#define MAX_CONNECTIONS   3 // the larger of the two: what the per-connection arrays hold
-#define CONNECTION_STAGGER_MS 1500 // four opened at the same instant all stalled once
+#define HELPER_DRIVE_QUEUE_MB 8
+#define MAX_CONNECTIONS   CONNECTIONS // the larger of the two: what the per-connection arrays hold
+#define CONNECTION_STAGGER_MS 150
 // Tries in a row that gain no ground before a piece is given up on. A try
 // that brought bytes - cut off, or dropped as slow - costs nothing: it is
 // progress, not a failure, and counting it meant a slow line ran out of
@@ -69,6 +71,7 @@ DESCRIPTION : Downloads a Redump game's zip from archive.org and installs it as
 #define OFFLINE_WAIT_MS   (10 * 60 * 1000)
 #define OFFLINE_RETRY_MS  10000
 #define STAGING_FOLDER    "Omni360Staging"
+#define READ_CHUNK        (4UL * 1024 * 1024) // of a piece, read back to unpack it
 #define SPACE_MARGIN      (64ULL * 1024 * 1024)
 #define AUTH_MAX          256
 
@@ -83,11 +86,21 @@ struct GameJob
     bool pause; // stop like a cancel, but keep the job and its pieces
     bool handedOver;
     bool told;  // a record, and already counted in a startup summary
+
+    // Its speed and time left, which SnapFor reads off for the Queue.
+    TransferMeter meter;
+    unsigned long long meterLeft; // bytes still to come
+    bool live;                    // downloading: SnapFor asks the download itself how far it is
+    struct Download *download;    // that one; NULL with none
+    bool streaming;               // its package is written as it comes in (StreamedPackage)
+    int notBeside;                // the job there wasn't room to download this one beside; 0 for none
 };
 
 static CRITICAL_SECTION g_lock;
 static HANDLE g_wake = NULL;
 static HANDLE g_thread = NULL;
+static HANDLE g_aheadWake = NULL; // the next game's download may be able to start
+static HANDLE g_aheadThread = NULL;
 static bool g_running = false;
 static bool g_shutdown = false;
 static char g_gamesPath[512] = "";
@@ -167,8 +180,13 @@ static bool NoteStillThere(const InstalledZip &z, const char *gamesPath)
         return PathExists(z.folder);
     if (z.folder[0] != '\0')
     {
+        // One that brought every disc is noted as the folder they're all in.
         char xex[200];
         _snprintf(xex, sizeof(xex), "%s\\default.xex", z.folder);
+        xex[sizeof(xex) - 1] = '\0';
+        if (PathExists(xex))
+            return true;
+        _snprintf(xex, sizeof(xex), "%s\\Disc1\\default.xex", z.folder);
         xex[sizeof(xex) - 1] = '\0';
         return PathExists(xex);
     }
@@ -1378,36 +1396,69 @@ static std::string HostOf(const std::string &url); // with the server ranking, b
 
 // How long a connection may receive nothing at all before it's dropped and
 // resumed - the slow check can't see a stall, as nothing arrives to check.
-// archive.org stops sending on both connections at once about once a
-// minute; at the TLS layer's usual two minutes, five of those cost ten
-// minutes of a Naruto download, and at 20 seconds thirty cost eleven of its
-// 32. A range of a zip starts in a second or two, so this can be short.
-// 3 seconds since 2026-11-10 (was 10). The stalls are on the console's side -
-// a PC on the same router fetched the same file through four of them without
-// a pause - and they end sooner when the connections are dropped sooner: at
-// 10 seconds a resumed range crawled at 0.01 MB/s for ten more, at 3 it
-// restarts at about 0.5 MB/s, and a minute with a stall in it went from
-// 1.0-2.3 MB/s to about 2.5. Measured over four stalls in five minutes.
-#define STALL_TIMEOUT_MS   3000
+// archive.org's servers pause, all of a download's connections together, and
+// carry on by themselves: 2 to 4 seconds each time, from a PC that waited them
+// out (2026-12-30). It was 3 seconds, which hung up just before most of them
+// ended: 156 times in one 8 GB game that day, each a new connection to a
+// server whose first answer took up to 4.3 seconds as well. The 3 was from
+// 2026-11-10, when the connections asked for more between them than the line
+// could hold (ARCHIVE_CONNECTIONS, downloadFile.h) and a stall lasted until
+// they were dropped.
+#define STALL_TIMEOUT_MS   6000
 // On Wi-Fi, gaps of a few seconds are the line's normal state, not a stall:
 // issue #25's log dropped dozens of connections at 3 seconds that resumed at
-// the same speed, each one a new TLS handshake over the slow link. Unmeasured
-// as yet against 3 - the log says which one a download used.
-#define WIFI_STALL_TIMEOUT_MS 6000
+// the same speed, each one a new TLS handshake over the slow link. The same
+// for a cable that turns out no steadier (ArchiveLineUnsteady).
+#define WIFI_STALL_TIMEOUT_MS 10000
 #define HELPER_STALL_MS    60000 // the PC helper, which may be waiting on archive.org
 
 // Slow drops and failed retries on one server before moving to the next.
-// Cut-offs that resume don't count: every server cuts both connections every
-// few minutes, and moving for those would only find slower ones.
+// Cut-offs that resume don't count: every server cuts connections now and
+// then, and moving for those would only find slower ones.
 #define STRIKES_TO_SWITCH  2
+#define STRIKE_SAME_MS     2000   // strikes this close together are one: the same few seconds, on several connections
+
+// How long until a faster server that was moved away from is tried again,
+// twice as long each time it fails. It was never: one that didn't answer two
+// new connections for 3 seconds, while the rest were getting 9.7 MB/s from
+// it, left the last 40% of a game to one giving 2 (2026-12-30).
+#define SERVER_AWAY_MS     30000
+#define SERVER_AWAY_MAX_MS 480000
+
+// Every connection equally slow is the line, or the server: some start
+// quickly and then crawl (13 MB/s for five seconds and under 4 after that,
+// from a PC, 2026-12-30), and the ranking only sees the start. So with the
+// whole download under CRAWL_RATE, one connection tries another server, on
+// the piece it has: what comes is kept. If it does LOOK_WORTH times as well as
+// the average of the rest, they all go there; if the line is what's slow, it
+// won't. The first LOOK_SETTLE_MS are left out, being the quick start.
+#define CRAWL_RATE         (5ULL * 1024 * 1024)
+#define LOOK_SETTLE_MS     6000
+#define LOOK_MS            15000 // and then it has this long
+#define LOOK_WORTH         2
+#define LOOK_AGAIN_MS      60000 // from one to the next, twice as long each time
+#define LOOK_AGAIN_MAX_MS  480000
 #define MAX_SERVERS        5
 
 struct Download
 {
     std::string servers[MAX_SERVERS]; // fastest first, redirects already followed
+    DWORD roundTrip[MAX_SERVERS];     // ms to each, the shortest seen; 0 for not known
     int serverCount;
     int serverAt;                     // the one in use
-    int strikes;                      // against it
+    int strikes;                      // against it, since it last brought a whole piece
+    DWORD strikeAt;                   // the last of them
+    DWORD leftServerAt;               // when it was last moved on from one
+    DWORD serverAway;                 // and how long to leave the fastest alone after that
+    int fastest;                      // the best of archive.org's own, as far as is known
+    int lookSlot;                     // the connection trying another server (CRAWL_RATE), or -1
+    int lookServer;                   // that server, and after it's done the last one tried
+    DWORD lookAt;                     // when it began, or when the last one ended
+    DWORD lookWait;                   // how long until the next
+    DWORD lookFrom;                   // when its first seconds were over and the counts below began, or 0
+    unsigned long long lookBytes;     // what it has had since then
+    unsigned long long lookMoved;     // movedBytes then
+    bool moveOver[MAX_CONNECTIONS];   // a much faster server was found: drop and resume there
     int helperServer;                 // the PC helper's place in servers, or -1
     DWORD leftHelperAt;               // when a failing helper was moved away from
     const char *auth;
@@ -1415,9 +1466,17 @@ struct Download
     unsigned long long total; // bytes of the zip that are needed
     unsigned long pieceCount;
     unsigned long nextPiece;
+    int active;                                    // connections with a piece in hand
+    int opened;                                    // connections made to archive.org, over them all, for the log
+    unsigned long handedBack[MAX_CONNECTIONS];     // pieces begun by one that then stood down (ArchiveConnectionsNow)
+    unsigned long long handedBytes[MAX_CONNECTIONS]; // and how much of each is on the drive
+    int handedCount;                               // never more than the connections: they're taken before new ones
     bool *done;
     unsigned long long doneBytes;
     unsigned long long movedBytes;  // everything received, finished pieces or not
+    DWORD rateStart;                // and since when, from how much of it, for the service check
+    unsigned long long rateFrom;
+    unsigned long long lastRate;    // bytes a second over the last full stretch of that, or 0
     unsigned long long inFlight[MAX_CONNECTIONS];
     unsigned long long resumedAt[MAX_CONNECTIONS]; // what a resumed piece already had
     DWORD threadIds[MAX_CONNECTIONS];
@@ -1435,9 +1494,26 @@ struct Download
     const bool *cancel;
     const bool *pause;        // the other way a job stops - see Stopping
     HANDLE pieceReady;        // auto-reset: a piece finished, or the download stopped
+    volatile LONG running;    // connections still going
+    bool interrupted;         // they left for a pause that was then taken back: see ConnectionDone
+    DWORD startedAt, endedAt; // endedAt: when the last of them was done
+    bool fromArchive;         // counted among the transfers sharing the line
 };
 
+// The one whose connections are running, for PieceProgress. Never two at once:
+// the next game's only starts when this one's are done (DownloadAhead).
 static Download *g_download = NULL;
+
+// How much of it is here, finished pieces or not. Under the lock.
+static unsigned long long BytesHere(const Download &d, unsigned long long needed)
+{
+    unsigned long long bytes = d.doneBytes;
+    for (int i = 0; i < MAX_CONNECTIONS; ++i)
+        bytes += d.inFlight[i];
+    for (int i = 0; i < d.handedCount; ++i)
+        bytes += d.handedBytes[i];
+    return bytes > needed ? needed : bytes;
+}
 
 // The connections and the indexer ask this between every read, and nothing
 // else: a pause that isn't here is one that changes the words on screen and
@@ -1445,6 +1521,115 @@ static Download *g_download = NULL;
 static bool Stopping(const Download *d)
 {
     return d->failed || *d->cancel || *d->pause || g_shutdown;
+}
+
+// One connection fewer. The last one out gives back this download's share of
+// the line, however long the unpacking still takes, and lets the next game's
+// download start (DownloadAhead).
+static void ConnectionDone(Download *d)
+{
+    if (InterlockedDecrement(&d->running) != 0)
+        return;
+    d->endedAt = GetTickCount();
+
+    // Pause and Resume pressed in quick succession: the connections saw the
+    // pause and the job didn't, and it would wait for the rest for good. It
+    // goes back in line instead (InstallDownload).
+    EnterCriticalSection(&g_lock);
+    if (d->doneBytes < d->total && !Stopping(d))
+        d->failed = d->interrupted = true;
+    LeaveCriticalSection(&g_lock);
+    SetEvent(d->pieceReady);
+    if (d->fromArchive)
+        ArchiveTransferEnd();
+    SetEvent(g_aheadWake);
+}
+
+// The first of archive.org's own in the ranking, or a better one found since.
+static int FastestServer(const Download *d)
+{
+    return d->fastest;
+}
+
+// One connection to try another server, with the download crawling. The one
+// that gets true drops its request, and its next goes there. Under the lock.
+static bool LookElsewhere(Download *d, int slot, unsigned long long wholeRate)
+{
+    if (wholeRate >= CRAWL_RATE || d->lookSlot >= 0 || d->active < 2 || d->nextPiece >= d->pieceCount ||
+        d->serverAt != FastestServer(d) || GetTickCount() - d->lookAt < d->lookWait)
+        return false;
+    // Each in turn, from the last one tried.
+    int server = d->lookServer;
+    for (int i = 0; i < d->serverCount; ++i)
+    {
+        server = (server + 1) % d->serverCount;
+        if (server != d->serverAt && server != d->helperServer)
+        {
+            d->lookSlot = slot;
+            d->lookServer = server;
+            d->lookAt = GetTickCount();
+            d->lookFrom = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+// The look is over, whichever way it went. Under the lock.
+static void EndLook(Download *d)
+{
+    d->lookSlot = -1;
+    d->lookAt = GetTickCount();
+    d->lookWait = d->lookWait == 0 ? LOOK_AGAIN_MS
+                  : d->lookWait * 2 < LOOK_AGAIN_MAX_MS ? d->lookWait * 2 : LOOK_AGAIN_MAX_MS;
+}
+
+enum LookResult { LOOK_GOING, LOOK_NO_BETTER, LOOK_SLOWER, LOOK_MOVED };
+
+// How the look is going, from its own connection, which has just had some
+// more. mine and others are bytes a second, once it's over. Under the lock.
+static LookResult JudgeLook(Download *d, unsigned long long more, unsigned long long *mine, unsigned long long *others)
+{
+    const DWORD now = GetTickCount();
+    if (d->lookFrom == 0)
+    {
+        if (now - d->lookAt >= LOOK_SETTLE_MS)
+        {
+            d->lookFrom = now != 0 ? now : 1;
+            d->lookBytes = 0;
+            d->lookMoved = d->movedBytes;
+        }
+        return LOOK_GOING;
+    }
+    d->lookBytes += more;
+    const DWORD counted = now - d->lookFrom; // the same seconds for both sides
+    if (counted < LOOK_MS)
+        return LOOK_GOING;
+
+    const int rest = d->active > 1 ? d->active - 1 : 1;
+    *mine = d->lookBytes * 1000 / counted;
+    *others = (d->movedBytes - d->lookMoved - d->lookBytes) * 1000 / counted / rest;
+    const bool stillThere = d->serverAt == FastestServer(d);
+    EndLook(d);
+    if (!stillThere || *mine < SLOW_TRICKLE || *mine < *others * LOOK_WORTH)
+        return *mine < *others ? LOOK_SLOWER : LOOK_NO_BETTER;
+    d->fastest = d->serverAt = d->lookServer;
+    d->strikes = 0;
+    d->serverAway = 0;
+    return LOOK_MOVED;
+}
+
+// Time to try the fastest server again, after it was moved away from. The
+// connection that gets true goes to it; if it does well, the slow check sends
+// the others after it. Under the lock.
+static bool BackToFastest(Download *d)
+{
+    if (d->serverAt == d->helperServer || d->serverAt == FastestServer(d) ||
+        GetTickCount() - d->leftServerAt < d->serverAway)
+        return false;
+    d->serverAt = FastestServer(d);
+    d->strikes = 0;
+    return true;
 }
 
 // The HTTP client's progress, for whichever connection is calling: the bytes
@@ -1456,13 +1641,16 @@ static bool PieceProgress(unsigned long long done, unsigned long long, unsigned 
         return false;
 
     const DWORD now = GetTickCount();
-    bool report = false, slow = false;
+    bool report = false, slow = false, back = false, look = false;
+    LookResult looked = LOOK_GOING;
+    unsigned long long lookRate = 0, othersRate = 0;
+    std::string lookHost;
     int slot = -1;
     unsigned long piece = 0;
     unsigned long long total = 0;
     double rate = 0.0, peerRate = 0.0;
-    unsigned long long windowClosed = 0; // bytes a second over it, if one just did
-    bool closed = false;
+    unsigned long long wholeRate = 0; // bytes a second, every connection together
+    bool wholeClosed = false;
     std::string host;
 
     EnterCriticalSection(&g_lock);
@@ -1477,8 +1665,8 @@ static bool PieceProgress(unsigned long long done, unsigned long long, unsigned 
     {
         const unsigned long long had = d->inFlight[slot];
         d->inFlight[slot] = d->resumedAt[slot] + done;
-        if (d->inFlight[slot] > had)
-            d->movedBytes += d->inFlight[slot] - had;
+        const unsigned long long more = d->inFlight[slot] > had ? d->inFlight[slot] - had : 0;
+        d->movedBytes += more;
         piece = d->piece[slot];
         total = d->inFlight[slot];
 
@@ -1489,20 +1677,60 @@ static bool PieceProgress(unsigned long long done, unsigned long long, unsigned 
         // helper that's really gone fails to connect, or goes past
         // HELPER_STALL_MS.
         const bool fromHelper = d->helperServer >= 0 && d->serverAt == d->helperServer;
+        if (fromHelper || now - d->rateStart >= SLOW_WINDOW_MS)
+        {
+            wholeClosed = !fromHelper;
+            wholeRate = (d->movedBytes - d->rateFrom) * 1000 / (now - d->rateStart + 1);
+            d->rateStart = now;
+            d->rateFrom = d->movedBytes;
+            if (!fromHelper)
+            {
+                d->lastRate = wholeRate;
+                look = keepGoing && LookElsewhere(d, slot, wholeRate);
+            }
+        }
+        if (look)
+        {
+            d->tooSlow[slot] = true;
+            keepGoing = false;
+            lookHost = HostOf(d->servers[d->lookServer]);
+        }
+        else if (slot == d->lookSlot)
+        {
+            const int from = d->serverAt;
+            looked = JudgeLook(d, more, &lookRate, &othersRate);
+            if (looked != LOOK_GOING)
+                lookHost = HostOf(d->servers[d->lookServer]);
+            if (looked == LOOK_MOVED)
+            {
+                host = HostOf(d->servers[from]);
+                for (int i = 0; i < MAX_CONNECTIONS; ++i)
+                    d->moveOver[i] = (i != slot);
+            }
+            else if (looked == LOOK_SLOWER && keepGoing)
+            {
+                d->tooSlow[slot] = true; // back to the one the rest are on
+                keepGoing = false;
+            }
+        }
+        else if (d->moveOver[slot] && keepGoing)
+        {
+            d->tooSlow[slot] = true;
+            keepGoing = false;
+        }
+        d->moveOver[slot] = d->moveOver[slot] && keepGoing;
         const DWORD elapsed = now - d->windowStart[slot];
         if (elapsed >= SLOW_WINDOW_MS && fromHelper)
         {
             d->windowStart[slot] = now;
             d->windowFrom[slot] = done;
         }
-        else if (elapsed >= SLOW_WINDOW_MS)
+        else if (elapsed >= SLOW_WINDOW_MS && keepGoing && slot != d->lookSlot)
         {
             const unsigned long long got = done - d->windowFrom[slot];
             const unsigned long long mine = got * 1000 / elapsed;
             rate = got / 1048576.0 / (elapsed / 1000.0);
             d->windowRate[slot] = mine;
-            windowClosed = mine;
-            closed = true;
 
             // The best any other connection managed over its last full
             // window. Nothing to compare against until one has finished.
@@ -1524,7 +1752,15 @@ static bool PieceProgress(unsigned long long done, unsigned long long, unsigned 
             d->windowStart[slot] = now;
             d->windowFrom[slot] = done;
         }
-        if (!slow && d->resumedAt[slot] > 0 && now - d->lastLog[slot] >= RESUME_LOG_MS)
+        // Not once it's done with its piece: that can be five minutes, on a
+        // server as slow as some are.
+        if (keepGoing && slot != d->lookSlot && BackToFastest(d))
+        {
+            d->tooSlow[slot] = true;
+            keepGoing = false;
+            back = true;
+        }
+        if (!slow && keepGoing && d->resumedAt[slot] > 0 && now - d->lastLog[slot] >= RESUME_LOG_MS)
         {
             // Over the window so far, or the one just finished.
             d->lastLog[slot] = now;
@@ -1533,17 +1769,29 @@ static bool PieceProgress(unsigned long long done, unsigned long long, unsigned 
             if (rate == 0.0 && since > 0)
                 rate = (done - d->windowFrom[slot]) / 1048576.0 / (since / 1000.0);
         }
-        if (report || slow)
-            host = HostOf(d->servers[d->serverAt]);
+        if (report || slow || back)
+            host = HostOf(d->servers[slot == d->lookSlot ? d->lookServer : d->serverAt]);
     }
     LeaveCriticalSection(&g_lock);
 
-    // One connection's honest throughput over a full window, for the check
-    // that works out whether a slow download is archive.org or this line.
-    if (closed)
-        ReportConnectionRate(windowClosed);
+    // For the check that works out whether a slow download is archive.org or
+    // this line.
+    if (wholeClosed)
+        ReportDownloadRate(wholeRate);
 
-    if (slow && peerRate > 0.0)
+    if (look)
+        dprintf("[game] only %.2f MB/s in all - connection %d is trying %s\n", wholeRate / 1048576.0, slot + 1,
+                lookHost.c_str());
+    else if (looked == LOOK_MOVED)
+        dprintf("[game] %s: %.2f MB/s on one connection, against %.2f on each of the rest - all moving there\n",
+                lookHost.c_str(), lookRate / 1048576.0, othersRate / 1048576.0);
+    else if (looked != LOOK_GOING)
+        dprintf("[game] %s: %.2f MB/s on one connection, against %.2f on each of the rest - staying\n",
+                lookHost.c_str(), lookRate / 1048576.0, othersRate / 1048576.0);
+
+    if (back)
+        dprintf("[game] piece %lu on connection %d: trying %s again\n", piece, slot + 1, host.c_str());
+    else if (slow && peerRate > 0.0)
         dprintf("[game] piece %lu on connection %d: %.2f MB/s from %s for %ds, against %.2f on the best other "
                 "connection - dropping it to resume\n",
                 piece, slot + 1, rate, host.c_str(), SLOW_WINDOW_MS / 1000, peerRate);
@@ -1558,18 +1806,28 @@ static bool PieceProgress(unsigned long long done, unsigned long long, unsigned 
 }
 
 // A slow drop or a failed retry against the server in use - server, the one
-// the request went to. Enough of them, and both connections move to the next
+// the request went to. Enough of them, and every connection moves to the next
 // server in the ranking, back round to the first after the last. A strike
 // against a server already left behind doesn't count.
 static void StrikeServer(Download *d, int server, const char *why)
 {
     std::string from, to;
     EnterCriticalSection(&g_lock);
-    if (server == d->serverAt && ++d->strikes >= STRIKES_TO_SWITCH && d->serverCount > 1)
+    const DWORD now = GetTickCount();
+    if (server == d->serverAt && (d->strikes == 0 || now - d->strikeAt >= STRIKE_SAME_MS))
+    {
+        d->strikes++;
+        d->strikeAt = now;
+    }
+    if (server == d->serverAt && d->strikes >= STRIKES_TO_SWITCH && d->serverCount > 1)
     {
         from = HostOf(d->servers[d->serverAt]);
         if (d->serverAt == d->helperServer)
-            d->leftHelperAt = GetTickCount();
+            d->leftHelperAt = now;
+        else if (d->serverAt == FastestServer(d))
+            d->serverAway = d->serverAway == 0 ? SERVER_AWAY_MS
+                            : d->serverAway * 2 < SERVER_AWAY_MAX_MS ? d->serverAway * 2 : SERVER_AWAY_MAX_MS;
+        d->leftServerAt = now;
         d->serverAt = (d->serverAt + 1) % d->serverCount;
         d->strikes = 0;
         to = HostOf(d->servers[d->serverAt]);
@@ -1624,25 +1882,56 @@ static DWORD WINAPI ConnectionEntry(LPVOID param)
     const int slot = args->slot;
 
     const bool wifi = OnWifiNow();
-    XboxTLS_SetThreadIoTimeout(wifi ? WIFI_STALL_TIMEOUT_MS : STALL_TIMEOUT_MS);
     if (slot == 0)
         dprintf("[game] on %s: a connection is dropped after %d s with nothing arriving\n", wifi ? "Wi-Fi" : "a cable",
                 (wifi ? WIFI_STALL_TIMEOUT_MS : STALL_TIMEOUT_MS) / 1000);
     PcHelperSetThreadBypass(true); // this installer picks the helper itself
 
+    // Kept open from one piece to the next.
+    HttpsSession *session = HttpsSessionOpen(QuietPrint);
+
     for (;;)
     {
+        const int allowed = ArchiveConnectionsNow();
         EnterCriticalSection(&g_lock);
         // Pieces an earlier run already finished are on the drive - step over
         // them rather than fetching them again.
         while (d->nextPiece < d->pieceCount && d->done[d->nextPiece])
             d->nextPiece++;
-        if (Stopping(d) || d->nextPiece >= d->pieceCount)
+        if (Stopping(d) || (d->nextPiece >= d->pieceCount && d->handedCount == 0))
         {
             LeaveCriticalSection(&g_lock);
             break;
         }
-        unsigned long index = d->nextPiece++;
+        // The PC helper needs only the first few, and a line that keeps going
+        // quiet can't take them all. The rest wait: either may change part
+        // way through.
+        const bool viaHelper = d->helperServer >= 0 && d->serverAt == d->helperServer;
+        if (viaHelper ? slot >= HELPER_CONNECTIONS : d->active >= allowed)
+        {
+            LeaveCriticalSection(&g_lock);
+            Sleep(500);
+            continue;
+        }
+        unsigned long index;
+        unsigned long long have = 0; // bytes of the piece already in tempPath
+        if (d->handedCount > 0)
+        {
+            // The earliest: it's the one the unpacking gets to first.
+            int first = 0;
+            for (int i = 1; i < d->handedCount; ++i)
+                if (d->handedBack[i] < d->handedBack[first])
+                    first = i;
+            index = d->handedBack[first];
+            have = d->handedBytes[first];
+            d->handedCount--;
+            d->handedBack[first] = d->handedBack[d->handedCount];
+            d->handedBytes[first] = d->handedBytes[d->handedCount];
+            d->inFlight[slot] = d->resumedAt[slot] = have;
+        }
+        else
+            index = d->nextPiece++;
+        d->active++;
         LeaveCriticalSection(&g_lock);
 
         unsigned long long from = (unsigned long long)index * PIECE_SIZE;
@@ -1660,11 +1949,18 @@ static DWORD WINAPI ConnectionEntry(LPVOID param)
 
         // A cut-off piece resumes where it stopped: the rest goes to a second
         // file, appended to the first - the HTTP client only writes files
-        // from the start. Both connections stall together every few minutes,
-        // often well into a piece, and are cut off after STALL_TIMEOUT_MS.
+        // from the start. One that stalls, often well into a piece, is cut
+        // off after STALL_TIMEOUT_MS.
+        if (have > 0)
+        {
+            if (FileSize(tempPath) != have)
+                have = 0;
+            dprintf("[game] piece %lu: taken up on connection %d with %I64u of %I64u bytes in\n", index, slot + 1,
+                    have, length);
+        }
         bool got = false;
+        bool handBack = false; // for another connection to finish
         int status = 0;
-        unsigned long long have = 0; // bytes of the piece already in tempPath
         int fruitless = 0;           // tries in a row that brought nothing
         int tries = 0;
         bool noAnswer = false;  // the last try reached no server at all
@@ -1672,6 +1968,19 @@ static DWORD WINAPI ConnectionEntry(LPVOID param)
         DWORD started = GetTickCount();
         while (!got && !Stopping(d))
         {
+            // The line has turned out not to take this many: a try that has
+            // just ended is the time to be one fewer.
+            const bool unsteady = ArchiveLineUnsteady();
+            if (tries > 0 && unsteady)
+            {
+                const int most = ArchiveConnectionsNow();
+                EnterCriticalSection(&g_lock);
+                handBack = d->active > most && !(d->helperServer >= 0 && d->serverAt == d->helperServer);
+                LeaveCriticalSection(&g_lock);
+                if (handBack)
+                    break;
+            }
+
             if (fruitless >= PIECE_ATTEMPTS)
             {
                 // Out of tries. Only a network that's gone earns more.
@@ -1704,6 +2013,8 @@ static DWORD WINAPI ConnectionEntry(LPVOID param)
                     break;
                 dprintf("[game] piece %lu: trying again after %lu s without a network\n", index,
                         (GetTickCount() - offlineSince) / 1000);
+                HttpsSessionClose(session); // the network stack from its start, too
+                session = HttpsSessionOpen(QuietPrint);
                 started = GetTickCount();
             }
             else if (tries++ > 0)
@@ -1749,9 +2060,20 @@ static DWORD WINAPI ConnectionEntry(LPVOID param)
                     dprintf("[game] the PC helper is back - downloading through it again\n");
             }
 
+            // The same for a faster server than the one in use.
+            std::string backTo;
             EnterCriticalSection(&g_lock);
-            server = d->serverAt;
+            if (BackToFastest(d))
+                backTo = HostOf(d->servers[d->serverAt]);
+            LeaveCriticalSection(&g_lock);
+            if (!backTo.empty())
+                dprintf("[game] trying %s again\n", backTo.c_str());
+
+            EnterCriticalSection(&g_lock);
+            server = slot == d->lookSlot ? d->lookServer : d->serverAt;
             url = d->servers[server];
+            d->moveOver[slot] = false; // this one goes there anyway
+            const DWORD roundTrip = d->roundTrip[server];
             d->resumedAt[slot] = resumeFrom;
             d->inFlight[slot] = resumeFrom;
             d->piece[slot] = index;
@@ -1766,13 +2088,56 @@ static DWORD WINAPI ConnectionEntry(LPVOID param)
             const char *target = (resumeFrom > 0) ? restPath : tempPath;
             unsigned long long size = 0;
             if (_strnicmp(url.c_str(), "http://", 7) == 0)
+            {
                 // The PC helper. It may wait on archive.org for a chunk, so
                 // a longer stall than archive.org's own is fine.
+                HttpSetThreadDriveQueue(HELPER_DRIVE_QUEUE_MB);
                 status = HttpGetToFilePlain(url.c_str(), headers, target, length - resumeFrom, HELPER_STALL_MS,
                                             PieceProgress);
+            }
             else
-                status = httpRequestHTTPS(url, HTTP_GET, NULL, headers, target, NULL, &size, true, NULL, 0,
-                                          QuietPrint, length - resumeFrom, PieceProgress);
+            {
+                HttpSetThreadDriveQueue(DRIVE_QUEUE_MB);
+                XboxTLS_SetThreadIoTimeout(wifi || unsteady ? WIFI_STALL_TIMEOUT_MS : STALL_TIMEOUT_MS);
+                XboxTLS_SetThreadReceiveWindow(ArchiveWindowKB(roundTrip, wifi));
+                const int before = HttpsSessionConnections(session);
+                if (session != NULL)
+                    status = HttpsSessionGetFile(session, url, headers, target, length - resumeFrom, PieceProgress);
+                else
+                    status = httpRequestHTTPS(url, HTTP_GET, NULL, headers, target, NULL, &size, true, NULL, 0,
+                                              QuietPrint, length - resumeFrom, PieceProgress);
+
+                // How far the server is, for the next one's buffer: the
+                // shortest, as a busy line makes the others look further.
+                const DWORD took = XboxTLS_LastConnectMs();
+                // Part way through, not before its first byte: that may be
+                // the server.
+                const bool quiet = XboxTLS_TimedOut() && FileSize(target) > 0;
+                EnterCriticalSection(&g_lock);
+                d->opened += HttpsSessionConnections(session) - before;
+                if (took > 0 && (d->roundTrip[server] == 0 || took < d->roundTrip[server]))
+                    d->roundTrip[server] = took;
+                // The better of the last stretch and this one, which may be
+                // mostly the silence.
+                const DWORD since = GetTickCount() - d->rateStart;
+                unsigned long long rate = (d->movedBytes - d->rateFrom) * 1000 / (since + 1);
+                if (since < 5000 || rate < d->lastRate)
+                    rate = d->lastRate;
+                LeaveCriticalSection(&g_lock);
+                if (quiet)
+                    ArchiveWentQuiet(rate);
+            }
+
+            // The server being tried isn't worth more than one go.
+            EnterCriticalSection(&g_lock);
+            const bool gaveUp = slot == d->lookSlot && server == d->lookServer && server != d->serverAt &&
+                                !d->tooSlow[slot] && !Stopping(d) &&
+                                (status != 206 || FileSize(target) < length - resumeFrom);
+            if (gaveUp)
+                EndLook(d);
+            LeaveCriticalSection(&g_lock);
+            if (gaveUp)
+                dprintf("[game] %s didn't keep going - staying\n", HostOf(url).c_str());
 
             // Dropped by the slow check: what came is good, as if cut off.
             EnterCriticalSection(&g_lock);
@@ -1805,6 +2170,12 @@ static DWORD WINAPI ConnectionEntry(LPVOID param)
             if (status == 206 && onDisk == length && MoveFileExA(tempPath, finalPath, MOVEFILE_REPLACE_EXISTING))
             {
                 got = true;
+                EnterCriticalSection(&g_lock);
+                if (server == d->serverAt)
+                    d->strikes = 0;
+                if (server == FastestServer(d) && server == d->serverAt)
+                    d->serverAway = 0; // well again
+                LeaveCriticalSection(&g_lock);
                 DWORD ms = GetTickCount() - started;
                 double mb = (length - resumeFrom) / 1048576.0;
                 dprintf("[game] piece %lu on connection %d: %.1f MB in %.1fs, %.2f MB/s (%s)\n", index, slot + 1,
@@ -1851,13 +2222,21 @@ static DWORD WINAPI ConnectionEntry(LPVOID param)
                 fruitless = 0;
             }
         }
-        if (!got)
+        if (!got && !handBack)
             DeleteFileA(tempPath);
 
         EnterCriticalSection(&g_lock);
         d->resumedAt[slot] = 0;
         d->inFlight[slot] = 0;
-        if (got)
+        d->active--;
+        if (slot == d->lookSlot && (handBack || d->nextPiece >= d->pieceCount))
+            EndLook(d); // it has no next piece to go on with
+        if (handBack)
+        {
+            d->handedBack[d->handedCount] = index;
+            d->handedBytes[d->handedCount++] = have;
+        }
+        else if (got)
         {
             d->done[index] = true;
             d->doneBytes += length;
@@ -1871,7 +2250,9 @@ static DWORD WINAPI ConnectionEntry(LPVOID param)
         SetEvent(d->pieceReady);
     }
 
+    HttpsSessionClose(session);
     SetEvent(d->pieceReady);
+    ConnectionDone(d);
     return 0;
 }
 
@@ -1930,9 +2311,25 @@ enum GameStep
     GAME_STEP_COUNT
 };
 static const float kGameStepShares[GAME_STEP_COUNT] = { 0.05f, 0.55f, 0.40f };
+// One that installs as it downloads (StreamedPackage): what's left after is
+// the last pieces to come in, and moving the package into place.
+static const float kStreamedStepShares[GAME_STEP_COUNT] = { 0.05f, 0.87f, 0.08f };
 
+// What the speed beside a phase is the speed of.
+enum MeterOf
+{
+    METER_NOTHING, // no speed to show
+    METER_NETWORK, // what's coming in
+    METER_DRIVE    // what's being unpacked or installed
+};
+
+// done of total is what's shown. The speed and the time left are worked out
+// from moved and left instead, which needn't be the same bytes: a download
+// picked back up shows how far it has checked, beside how fast the rest is
+// coming in.
 static void SetPhase(GameJob *job, GameStep step, const char *phase, unsigned long long done,
-                     unsigned long long total, unsigned long long bytesPerSec)
+                     unsigned long long total, MeterOf meterOf = METER_NOTHING, unsigned long long moved = 0,
+                     unsigned long long left = 0)
 {
     EnterCriticalSection(&g_lock);
     QueueJobSnapshot &s = job->snap;
@@ -1944,13 +2341,73 @@ static void SetPhase(GameJob *job, GameStep step, const char *phase, unsigned lo
     s.phase[sizeof(s.phase) - 1] = '\0';
     s.bytesDone = done;
     s.bytesTotal = total;
-    s.bytesPerSec = bytesPerSec;
-    s.secondsLeft = (bytesPerSec > 0 && total > done) ? (total - done) / bytesPerSec : 0;
+    s.downloadedAhead = false;
+    job->live = false;
+    if (meterOf == METER_NOTHING)
+        MeterReset(job->meter);
+    else
+        MeterNote(job->meter, GetTickCount(), meterOf, moved, total);
+    job->meterLeft = left;
     s.step = step;
     s.stepCount = GAME_STEP_COUNT;
     s.stepFraction = (total > 0) ? (float)((double)done / (double)total) : -1.0f;
-    s.fraction = JobFraction(kGameStepShares, step, s.stepFraction);
+    s.fraction = JobFraction(s.installsAsItComes ? kStreamedStepShares : kGameStepShares, step, s.stepFraction);
     LeaveCriticalSection(&g_lock);
+}
+
+// How far a zip has got, for the Queue: the pieces are unpacked in order, up to
+// unpackedTo, while the rest come in. staged: the one being unpacked was here
+// before this run. False once it's to stop.
+static bool ReportPieces(GameJob *job, const Download &d, unsigned long long unpackedTo, bool staged, bool viaHelper,
+                         unsigned long long *behindAt)
+{
+    const unsigned long long needed = d.total;
+    if (unpackedTo > needed)
+        unpackedTo = needed;
+
+    EnterCriticalSection(&g_lock);
+    const bool stop = Stopping(&d);
+    const bool allHere = d.doneBytes >= needed;
+    const bool installs = job->streaming;
+    const unsigned long long bytes = BytesHere(d, needed), moved = d.movedBytes;
+    job->viaPc = viaHelper && d.serverAt == 0 && !allHere;
+
+    // A download picked up from an earlier run reads its way back through
+    // what's already here before the first new byte arrives - the deflate
+    // stream can only be indexed from its start. That reads the drive rather
+    // than the network, so it says so, and it counts how far the reading has
+    // got rather than how many bytes are on the drive: those are all here from
+    // the first moment, and a bar sitting at 100% for several minutes looks
+    // like a hang. The speed is always what this run has fetched: new pieces
+    // come in while the old ones are read back, and the drive's reading speed
+    // beside a download read as one - 11 MB/s on a line getting 2.5
+    // (2026-12-29).
+    if (staged)
+        SetPhase(job, GAME_STEP_DOWNLOADING, Tr(STR_CHECKING_WHATS_ALREADY_DOWNLOADED), unpackedTo, needed,
+                 METER_NETWORK, moved, needed - bytes);
+    else if (allHere && installs)
+    {
+        // Down, and the last of it still to be installed.
+        if (*behindAt == 0)
+            *behindAt = unpackedTo;
+        SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_INSTALLING), unpackedTo - *behindAt, needed - *behindAt, METER_DRIVE,
+                 unpackedTo, needed - unpackedTo);
+    }
+    else if (allHere)
+        // Down, and the last of it still to be checked, before the install.
+        SetPhase(job, GAME_STEP_DOWNLOADING, Tr(STR_CHECKING_WHATS_ALREADY_DOWNLOADED), needed, needed, METER_DRIVE,
+                 unpackedTo, needed - unpackedTo);
+    else
+    {
+        SetPhase(job, GAME_STEP_DOWNLOADING,
+                 job->viaPc ? Tr(STR_DOWNLOADING_THROUGH_YOUR_PC)
+                 : installs ? Tr(STR_DOWNLOADING_AND_INSTALLING)
+                            : Tr(STR_LIB_DOWNLOADING),
+                 bytes, needed, METER_NETWORK, moved, needed - bytes);
+        job->live = true;
+    }
+    LeaveCriticalSection(&g_lock);
+    return !stop;
 }
 
 struct ConvertProgress
@@ -1968,9 +2425,9 @@ struct ConvertProgress
 static bool ConvertProgressFn(unsigned long long done, unsigned long long total, void *context)
 {
     ConvertProgress *p = (ConvertProgress *)context;
-    DWORD ms = GetTickCount() - p->started;
-    SetPhase(p->job, GAME_STEP_INSTALLING, p->phase != NULL ? p->phase : Tr(STR_INSTALLING), p->base + done,
-             p->total != 0 ? p->total : total, ms > 3000 ? done * 1000 / ms : 0);
+    const unsigned long long at = p->base + done, whole = p->total != 0 ? p->total : total;
+    SetPhase(p->job, GAME_STEP_INSTALLING, p->phase != NULL ? p->phase : Tr(STR_INSTALLING), at, whole, METER_DRIVE, at,
+             whole > at ? whole - at : 0);
 
     EnterCriticalSection(&g_lock);
     bool keepGoing = !p->job->cancel && !p->job->pause && !g_shutdown;
@@ -2044,35 +2501,26 @@ static std::string HostOf(const std::string &url)
     return url.substr(start, end == std::string::npos ? std::string::npos : end - start);
 }
 
-// The "result" of one of archive.org's metadata endpoints: a string, or the
-// strings of an array. Small replies - the endpoints are per field.
-static int MetadataStrings(const char *item, const char *field, std::string *out, int maxOut)
+// A server's probe, as it comes in: stopped by Stop or Pause, and cut short
+// on a server too slow to be worth the wait. It was one request of 4 MB a
+// server, with Stop heard only between them - and a server giving 0.07 MB/s
+// held both up for most of a minute (2026-12-29). The installer has the one
+// thread, so these are its alone.
+#define PROBE_MAX_MS 6000
+static GameJob *g_probeJob;
+static DWORD g_probeStarted;
+static unsigned long long g_probeBytes;
+static bool g_probeStopped; // Stop or Pause, not the time
+
+static bool ProbeProgress(unsigned long long bytesDone, unsigned long long, unsigned long long, unsigned long long)
 {
-    std::string u = std::string("https://archive.org/metadata/") + item + "/" + field;
-    char reply[4096];
-    unsigned long long len = 0;
-    if (Get(u, NULL, NULL, reply, sizeof(reply) - 1, &len) != 200)
-        return 0;
-    reply[len < sizeof(reply) ? (size_t)len : sizeof(reply) - 1] = '\0';
-
-    const char *p = strstr(reply, "\"result\"");
-    if (p == NULL)
-        return 0;
-    p += 8;
-
-    int n = 0;
-    while (n < maxOut)
+    g_probeBytes = bytesDone;
+    if (Cancelled(g_probeJob))
     {
-        const char *open = strchr(p, '"');
-        if (open == NULL)
-            break;
-        const char *close = strchr(open + 1, '"');
-        if (close == NULL)
-            break;
-        out[n++] = std::string(open + 1, close - open - 1);
-        p = close + 1;
+        g_probeStopped = true;
+        return false;
     }
-    return n;
+    return GetTickCount() - g_probeStarted < PROBE_MAX_MS;
 }
 
 // archive.org's redirect picks a server, and not always a fast one - a run
@@ -2084,32 +2532,25 @@ static int MetadataStrings(const char *item, const char *field, std::string *out
 // It is not a measure of the download to come: its first 4 MB arrives
 // several times faster than the rest, so nothing downstream should take it
 // for a speed the line can hold.
-static int RankServers(GameJob *job, const std::string &redirected, const char *item, const char *encodedZip,
-                       const char *auth, unsigned long long zipSize, std::string *out, int maxOut)
+// roundTrips gets how far each is, in ms, as far as it's known.
+static int RankServers(GameJob *job, const std::string &redirected, const char *auth, unsigned long long zipSize,
+                       std::string *out, DWORD *roundTrips, int maxOut)
 {
+    // The caller has just had an answer from it, on this thread.
+    roundTrips[0] = XboxTLS_LastConnectMs();
     const unsigned long long PROBE = 4ULL * 1024 * 1024;
     out[0] = redirected;
     if (zipSize < PROBE * 2)
         return 1;
 
-    std::string dir;
-    std::string servers[4];
-    int serverCount = 0;
-    if (MetadataStrings(item, "dir", &dir, 1) == 1 && !dir.empty())
-        serverCount = MetadataStrings(item, "workable_servers", servers, 4);
-
-    std::string candidates[5];
-    int count = 0;
-    candidates[count++] = redirected;
-    const std::string redirectedHost = HostOf(redirected);
-    for (int i = 0; i < serverCount; ++i)
-    {
-        if (servers[i] != redirectedHost)
-            candidates[count++] = std::string("https://") + servers[i] + dir + "/" + encodedZip;
-    }
+    // Copies kept elsewhere too. Until 2026-12-30 only the item's own pair
+    // were asked for, and a game was slow or fast by where the redirect went:
+    // 0.3 and 0.5 MB/s from the pair for one that day, 8.8 from the copy.
+    std::string candidates[MAX_SERVERS];
+    const int count = ArchiveServersFor(redirected, candidates, MAX_SERVERS);
     if (count == 1)
     {
-        dprintf("[game] no server list from archive.org; using %s\n", redirectedHost.c_str());
+        dprintf("[game] no server list from archive.org; using %s\n", HostOf(redirected).c_str());
         return 1;
     }
 
@@ -2123,33 +2564,59 @@ static int RankServers(GameJob *job, const std::string &redirected, const char *
     _snprintf(range, sizeof(range), "Range: bytes=%I64u-%I64u\r\n", PROBE, PROBE * 2 - 1);
     range[sizeof(range) - 1] = '\0';
 
+    char headers[1024];
+    _snprintf(headers, sizeof(headers), "%s%s", auth != NULL ? auth : "", range);
+    headers[sizeof(headers) - 1] = '\0';
+
     double rates[5];
+    DWORD trips[5];
     int ranked = 0;
     for (int i = 0; i < count && !Cancelled(job); ++i)
     {
+        // Each candidate is a storage server's own URL, so no redirects to
+        // follow - straight to the request, which can be stopped part way.
         std::string u = candidates[i];
-        unsigned long long len = 0;
-        DWORD started = GetTickCount();
-        int status = Get(u, auth, range, buffer, PROBE + 4095, &len);
-        DWORD ms = GetTickCount() - started;
+        unsigned long long len = PROBE + 4095;
+        g_probeJob = job;
+        g_probeStarted = GetTickCount();
+        g_probeBytes = 0;
+        g_probeStopped = false;
+        int status = httpRequestHTTPS(u, HTTP_GET, NULL, headers, "", buffer, &len, false, NULL, 0, QuietPrint, PROBE,
+                                      ProbeProgress);
+        DWORD ms = GetTickCount() - g_probeStarted;
+        if (g_probeStopped)
+            break;
 
-        if (status != 206 || len != PROBE)
+        // Cut short for time: what came in that long is its speed.
+        unsigned long long got = len;
+        if (status == HTTP_STATUS_CANCELLED && g_probeBytes > 0)
+        {
+            status = 206;
+            got = g_probeBytes;
+        }
+        else if (status == 206 && len != PROBE)
+            status = 0;
+        if (status != 206 || got == 0)
         {
             dprintf("[game] server %s: HTTP %d, %I64u bytes - skipped\n", HostOf(candidates[i]).c_str(), status, len);
             continue;
         }
-        double rate = PROBE / 1048576.0 / ((ms > 0 ? ms : 1) / 1000.0);
-        dprintf("[game] server %s: %.2f MB/s\n", HostOf(u).c_str(), rate);
+        double rate = got / 1048576.0 / ((ms > 0 ? ms : 1) / 1000.0);
+        const DWORD trip = XboxTLS_LastConnectMs();
+        dprintf("[game] server %s: %.2f MB/s%s, %lu ms away\n", HostOf(u).c_str(), rate,
+                got < PROBE ? " (cut short)" : "", trip);
 
         // Into place by speed; u is where it redirected to, if anywhere.
         int at = ranked;
         while (at > 0 && rates[at - 1] < rate)
         {
             rates[at] = rates[at - 1];
+            trips[at] = trips[at - 1];
             candidates[at] = candidates[at - 1];
             at--;
         }
         rates[at] = rate;
+        trips[at] = trip;
         candidates[at] = u;
         ranked++;
     }
@@ -2159,7 +2626,10 @@ static int RankServers(GameJob *job, const std::string &redirected, const char *
         return 1;
     int n = 0;
     for (; n < ranked && n < maxOut; ++n)
+    {
         out[n] = candidates[n];
+        roundTrips[n] = trips[n];
+    }
     dprintf("[game] downloading from %s\n", HostOf(out[0]).c_str());
     return n;
 }
@@ -2169,35 +2639,167 @@ static int RankServers(GameJob *job, const std::string &redirected, const char *
 // ---------------------------------------------------------------------------
 //
 // dmc_unrar (RarUnpack.h) reads the RAR straight out of the pieces, waiting
-// for each to land, on this thread - in place of the zip indexer, so the two
-// connections keep their cores. It writes the disc image to pieces of its own,
-// which the GoD install then reads like a stored RAR's. Unpacking runs at
-// about 3 MB/s on a console - slower than the download - so the bar follows
-// the unpacking, and a piece is deleted once the unpacking is past it: the
-// drive holds the image and whatever download is still waiting, never both
-// whole.
-
+// for each to land, on this thread - in place of the zip indexer, so the
+// connections keep their cores. A disc image goes to its package as it comes
+// (StreamedPackage), and to pieces of its own for as long as those might be
+// needed (ImagePieceWriter); a folder game's files go to their folder. The
+// Queue shows it as it does a zip's: the download, then what's left to unpack
+// once that's in.
 //
-// A folder game (RarUnpackAll) reads the whole archive for its headers before
-// it unpacks a byte, then reads it again: its pieces are kept until the
-// headers are read, then go as the unpacking passes them (Behind). Its bar is
-// the download and the unpacking together - the unpacking's size a guess
-// until the headers give it.
+// The unpacking can't be picked up part way through: after a pause or a power
+// cut it starts over. So the pieces are kept until the game is in, and only
+// the unpacking is done again. When the drive hasn't the room for that, a
+// piece is deleted once the unpacking is past it (LetGo), and then the drive
+// holds what's unpacked and whatever download is still waiting, never both
+// whole.
+//
+// The decoding does 15 to 19 MB of RAR a second on a console (2026-12-30, on
+// files from Halo 3 and The Lord of the Rings: Conquest), so it's the
+// download or the drive that sets the pace. Before dmc_unrar/rar30_fast.h it
+// was 2.6. So the drive gets threads of its own: the next of the download is
+// read while the last of it is unpacked (NextChunk), and what's unpacked is
+// written behind it (GodStreamWriter, or RarUnpack.cpp's FileWriter). DiRT 2,
+// 5.2 GB, was downloaded in 9:03 and unpacked by 10:27, where it had taken 50
+// minutes; PocketBike Racer, 0.7 GB in 43 files, was unpacked by 1:28, not 7:10.
+//
+// A solid RAR of a folder game is the exception. It's read twice: from end to
+// end for its headers, then to unpack it. Its pieces are always kept until
+// the second reading passes them (Behind), and its bar is the download and the
+// unpacking together - the unpacking's size a guess until the headers give it.
+
+// Reads one chunk of the download, on a thread of its own. The pieces are that
+// thread's from Start until Finish.
+class NextChunk
+{
+public:
+    explicit NextChunk(ZipPieces *pieces_)
+        : pieces(pieces_), buffer(NULL), from(0), len(0), busy(false), ok(false), quit(false),
+          work(CreateEvent(NULL, FALSE, FALSE, NULL)), done(CreateEvent(NULL, FALSE, FALSE, NULL)), thread(NULL)
+    {
+        buffer = (unsigned char *)VirtualAlloc(NULL, READ_CHUNK, MEM_COMMIT, PAGE_READWRITE);
+        if (buffer == NULL || work == NULL || done == NULL)
+            return;
+        thread = CreateThread(NULL, 64 * 1024, Entry, this, CREATE_SUSPENDED, NULL);
+        if (thread == NULL)
+            return;
+        XSetThreadProcessor(thread, 2); // as the read-ahead is for an install after the download
+        ResumeThread(thread);
+    }
+
+    ~NextChunk()
+    {
+        Finish();
+        if (thread != NULL)
+        {
+            quit = true;
+            SetEvent(work);
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+        }
+        if (work != NULL)
+            CloseHandle(work);
+        if (done != NULL)
+            CloseHandle(done);
+        if (buffer != NULL)
+            VirtualFree(buffer, 0, MEM_RELEASE);
+    }
+
+    void Start(unsigned long long from_, unsigned long len_)
+    {
+        if (thread == NULL)
+            return;
+        from = from_;
+        len = len_;
+        busy = true;
+        SetEvent(work);
+    }
+
+    // Waits for it, if one's being read. Whether it's the one at `at`, and
+    // read: then its buffer is changed for the caller's.
+    bool Take(unsigned long long at, unsigned char **cache, unsigned long long *start, unsigned long *length)
+    {
+        if (!Finish() || at < from || at >= from + len)
+            return false;
+        unsigned char *had = *cache;
+        *cache = buffer;
+        buffer = had;
+        *start = from;
+        *length = len;
+        return true;
+    }
+
+private:
+    static DWORD WINAPI Entry(LPVOID self)
+    {
+        ((NextChunk *)self)->Loop();
+        return 0;
+    }
+
+    void Loop()
+    {
+        for (;;)
+        {
+            WaitForSingleObject(work, INFINITE);
+            if (quit)
+                return;
+            {
+                DriveTurn turn;
+                ok = pieces->Read(from, buffer, len);
+            }
+            SetEvent(done);
+        }
+    }
+
+    bool Finish()
+    {
+        if (!busy)
+            return false;
+        WaitForSingleObject(done, INFINITE);
+        busy = false;
+        return ok;
+    }
+
+    NextChunk(const NextChunk &);
+    NextChunk &operator=(const NextChunk &);
+
+    ZipPieces *pieces;
+    unsigned char *buffer;
+    unsigned long long from;
+    unsigned long len;
+    bool busy;
+    volatile bool ok, quit;
+    HANDLE work, done, thread;
+};
+
 class DownloadingRar : public RarUnpackAllInput
 {
 public:
-    DownloadingRar(Download *d_, ZipPieces *pieces_, GameJob *job_, bool folder_ = false,
-                   unsigned long long unpackGuess_ = 0)
-        : d(d_), pieces(pieces_), job(job_), failed(false), consumed(0), dropped(0), lastReport(0),
-          started(GetTickCount()), cache(NULL), cacheStart(0), cacheLen(0), folder(folder_), opened(false),
-          unpackTotal(unpackGuess_), unpackDone(0), unpackStarted(0)
+    DownloadingRar(Download *d_, ZipPieces *pieces_, GameJob *job_, bool keep_, unsigned long long unpackGuess_ = 0)
+        : d(d_), pieces(pieces_), job(job_), failed(false), consumed(0), dropped(0), lastReport(0), cache(NULL),
+          cacheStart(0), cacheLen(0), keep(keep_), solid(false), opened(false), unpackTotal(unpackGuess_),
+          unpackDone(0), folder(unpackGuess_ > 0), behindAt(0), next(pieces_)
     {
-        cache = (unsigned char *)malloc(CACHE_SIZE);
+        cache = (unsigned char *)VirtualAlloc(NULL, READ_CHUNK, MEM_COMMIT, PAGE_READWRITE);
+        if (folder) // a disc image's StreamedPackage says so for itself
+        {
+            EnterCriticalSection(&g_lock);
+            job->snap.installsAsItComes = d->doneBytes < d->total;
+            LeaveCriticalSection(&g_lock);
+        }
     }
 
-    ~DownloadingRar() { free(cache); }
+    ~DownloadingRar()
+    {
+        if (cache != NULL)
+            VirtualFree(cache, 0, MEM_RELEASE);
+    }
 
     bool Failed() const { return failed; }
+
+    // The drive needs the room: the pieces go once they've been unpacked.
+    void LetGo() { keep = false; }
+    bool Keeping() const { return keep; }
+
     unsigned long long Size() { return d->total; }
 
     unsigned long Read(unsigned long long offset, void *buffer, unsigned long len)
@@ -2233,16 +2835,17 @@ public:
         return done;
     }
 
+    void ReadTwice() { solid = true; }
+
     void HeadersRead(unsigned long long unpacked)
     {
         opened = true;
         unpackTotal = unpacked;
-        unpackStarted = GetTickCount();
     }
 
     void Behind(unsigned long long offset)
     {
-        for (; (unsigned long long)(dropped + 1) * PIECE_SIZE <= offset; ++dropped)
+        for (; solid && !keep && (unsigned long long)(dropped + 1) * PIECE_SIZE <= offset; ++dropped)
         {
             char path[300];
             pieces->PiecePath(dropped, path, sizeof(path));
@@ -2264,73 +2867,111 @@ public:
     void Report(bool force)
     {
         const DWORD now = GetTickCount();
-        if (!force && now - lastReport < 500)
+        if (!force && now - lastReport < 200)
             return;
         lastReport = now;
 
         EnterCriticalSection(&g_lock);
         bool downloaded = (d->doneBytes >= d->total);
-        unsigned long long fetched = d->doneBytes;
-        for (int i = 0; i < MAX_CONNECTIONS; ++i)
-            fetched += d->inFlight[i];
+        unsigned long long fetched = BytesHere(*d, d->total);
+        const unsigned long long moved = d->movedBytes;
+        const bool viaPc = !downloaded && d->helperServer >= 0 && d->serverAt == d->helperServer;
+        job->viaPc = viaPc;
+        if (!solid && !downloaded)
+        {
+            SetPhase(job, GAME_STEP_DOWNLOADING,
+                     viaPc ? Tr(STR_DOWNLOADING_THROUGH_YOUR_PC) : Tr(STR_DOWNLOADING_AND_UNPACKING), fetched,
+                     d->total, METER_NETWORK, moved, d->total - fetched);
+            job->live = true;
+        }
         LeaveCriticalSection(&g_lock);
 
-        const DWORD ms = now - started;
-        if (folder)
+        if (solid)
         {
-            if (fetched > d->total)
-                fetched = d->total;
             const unsigned long long whole = d->total + unpackTotal;
             if (!opened)
-                SetPhase(job, GAME_STEP_DOWNLOADING, downloaded ? Tr(STR_READING_THE_ARCHIVE) : Tr(STR_LIB_DOWNLOADING), fetched,
-                         whole, ms > 3000 ? fetched * 1000 / ms : 0);
+                SetPhase(job, GAME_STEP_DOWNLOADING, downloaded ? Tr(STR_READING_THE_ARCHIVE)
+                                                          : viaPc ? Tr(STR_DOWNLOADING_THROUGH_YOUR_PC)
+                                                                  : Tr(STR_LIB_DOWNLOADING),
+                         fetched, whole, METER_NETWORK, moved, whole - fetched);
             else
-            {
-                const DWORD unpackMs = now - unpackStarted;
-                SetPhase(job, GAME_STEP_DOWNLOADING, Tr(STR_UNPACKING), d->total + unpackDone, whole,
-                         unpackMs > 3000 ? unpackDone * 1000 / unpackMs : 0);
-            }
+                SetPhase(job, GAME_STEP_DOWNLOADING, Tr(STR_UNPACKING), d->total + unpackDone, whole, METER_DRIVE,
+                         unpackDone, unpackTotal > unpackDone ? unpackTotal - unpackDone : 0);
             return;
         }
 
-        SetPhase(job, GAME_STEP_DOWNLOADING, downloaded ? Tr(STR_UNPACKING) : Tr(STR_DOWNLOADING_AND_UNPACKING), consumed,
-                 d->total, ms > 3000 ? consumed * 1000 / ms : 0);
+        if (!downloaded)
+            return;
+        const unsigned long long at = consumed < d->total ? consumed : d->total;
+        if (folder || job->streaming)
+        {
+            // Down, and the last of it still to be unpacked: what's left of
+            // the install, but for a moment.
+            if (behindAt == 0)
+                behindAt = at;
+            SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_UNPACKING), at - behindAt, d->total - behindAt, METER_DRIVE, at,
+                     d->total - at);
+        }
+        else // the install comes after
+            SetPhase(job, GAME_STEP_DOWNLOADING, Tr(STR_UNPACKING), d->total, d->total, METER_DRIVE, at, d->total - at);
     }
 
 private:
-    enum { CACHE_SIZE = 1024 * 1024 };
-
-    // Loads the cache from `at`, waiting for its piece. dmc_unrar reads the
-    // headers, then the data from start to end - so a read never needs a
-    // piece behind the one before, and those can go.
+    // Loads the cache from `at`, waiting for its piece. The reading goes from
+    // start to end, going back no further than a file's header - so it never
+    // needs a piece behind the one before, and those can go if they must.
     bool Fill(unsigned long long at)
     {
         const unsigned long index = (unsigned long)(at / PIECE_SIZE);
         if (!WaitFor(index))
             return false;
 
-        // One piece at most - the next may not be here yet.
-        unsigned long long end = (unsigned long long)(index + 1) * PIECE_SIZE;
-        if (end > d->total)
-            end = d->total;
-        unsigned long len = (end - at > CACHE_SIZE) ? CACHE_SIZE : (unsigned long)(end - at);
-        if (!pieces->Read(at, cache, len))
+        if (!next.Take(at, &cache, &cacheStart, &cacheLen))
         {
-            dprintf("[game] reading piece %lu to unpack failed\n", index);
-            return false;
+            const unsigned long long from = at - at % ZIP_READ_ALIGN;
+            const unsigned long len = ChunkFrom(from);
+            bool read;
+            {
+                DriveTurn turn;
+                read = pieces->Read(from, cache, len);
+            }
+            if (!read)
+            {
+                dprintf("[game] reading piece %lu to unpack failed\n", index);
+                return false;
+            }
+            cacheStart = from;
+            cacheLen = len;
         }
-        cacheStart = at;
-        cacheLen = len;
+
+        // The one after, if it's here.
+        const unsigned long long after = cacheStart + cacheLen;
+        if (after < d->total)
+        {
+            EnterCriticalSection(&g_lock);
+            const bool here = d->done[(unsigned long)(after / PIECE_SIZE)];
+            LeaveCriticalSection(&g_lock);
+            if (here)
+                next.Start(after, ChunkFrom(after));
+        }
 
         // Keep the one before, in case a header sits across the boundary.
-        // A folder game's go by Behind instead.
-        for (; !folder && dropped + 1 < index; ++dropped)
+        // A solid folder game's go by Behind instead.
+        for (; !solid && !keep && dropped + 1 < index; ++dropped)
         {
             char path[300];
             pieces->PiecePath(dropped, path, sizeof(path));
             DeleteFileA(path);
         }
         return true;
+    }
+
+    // Up to a multiple of READ_CHUNK, as ZipPieces is quickest at it. That's
+    // never past the end of a piece: the next may not be here yet.
+    unsigned long ChunkFrom(unsigned long long from) const
+    {
+        const unsigned long len = (unsigned long)(READ_CHUNK - from % READ_CHUNK);
+        return len < d->total - from ? len : (unsigned long)(d->total - from);
     }
 
     bool WaitFor(unsigned long index)
@@ -2342,10 +2983,10 @@ private:
             bool stop = Stopping(d);
             LeaveCriticalSection(&g_lock);
 
+            if (stop) // whether or not it's here: there can be gigabytes that are
+                return false;
             if (ready)
                 return true;
-            if (stop)
-                return false;
             Report(false);
             WaitForSingleObject(d->pieceReady, 500);
         }
@@ -2358,87 +2999,17 @@ private:
     unsigned long long consumed; // how far through the RAR the unpacking has read
     unsigned long dropped;       // pieces before this one are deleted
     DWORD lastReport;
-    DWORD started;
     unsigned char *cache;
     unsigned long long cacheStart;
     unsigned long cacheLen;
-    bool folder;
-    bool opened;                      // a folder game's headers are read
-    unsigned long long unpackTotal;   // what it unpacks to
+    bool keep;                        // the pieces: there's room for them
+    bool solid;                       // a folder game's RAR, read twice
+    bool opened;                      // ...and its headers are read
+    unsigned long long unpackTotal;   // ...and what it unpacks to
     unsigned long long unpackDone;
-    DWORD unpackStarted;
-};
-
-// The unpacked image, written as pieces the size of the download's, for a
-// StoredSource to read back - FATX can't hold a file of 4GB or more.
-class ImagePieceWriter : public RarUnpackOutput
-{
-public:
-    ImagePieceWriter(ZipPieces *image_) : image(image_), file(NULL), index(0), inPiece(0), buffer(NULL)
-    {
-        buffer = malloc(BUFFER_SIZE);
-    }
-
-    ~ImagePieceWriter()
-    {
-        Close();
-        free(buffer);
-    }
-
-    bool Write(const void *data, unsigned long len)
-    {
-        const unsigned char *p = (const unsigned char *)data;
-        while (len > 0)
-        {
-            if (file == NULL || inPiece == PIECE_SIZE)
-            {
-                if (file != NULL)
-                {
-                    bool ok = (fclose(file) == 0);
-                    file = NULL;
-                    index++;
-                    if (!ok)
-                        return false;
-                }
-                char path[300];
-                image->PiecePath(index, path, sizeof(path));
-                file = fopen(path, "wb");
-                if (file == NULL)
-                    return false;
-                if (buffer != NULL)
-                    setvbuf(file, (char *)buffer, _IOFBF, BUFFER_SIZE);
-                inPiece = 0;
-            }
-
-            unsigned long take = (unsigned long)(PIECE_SIZE - inPiece);
-            if (take > len)
-                take = len;
-            if (fwrite(p, 1, take, file) != take)
-                return false;
-            p += take;
-            len -= take;
-            inPiece += take;
-        }
-        return true;
-    }
-
-    bool Close()
-    {
-        if (file == NULL)
-            return true;
-        bool ok = (fclose(file) == 0);
-        file = NULL;
-        return ok;
-    }
-
-private:
-    enum { BUFFER_SIZE = 4 * 1024 * 1024 };
-
-    ZipPieces *image;
-    FILE *file;
-    unsigned long index;
-    unsigned long long inPiece;
-    void *buffer;
+    bool folder;                      // a folder game's: nothing to install after
+    unsigned long long behindAt;      // how far the unpacking was when the download finished
+    NextChunk next;
 };
 
 // ---------------------------------------------------------------------------
@@ -2755,6 +3326,40 @@ bool MoveDiscIntoFolderGames(const char *gamesPath, const char *gameName, int di
 // folder then.
 static char g_contentPath[160] = "";
 
+// A multi-disc game's RAR (a ZTM one) has its first disc at the top, and each
+// other disc whole in a folder there: Disc2, Disc3. Set out instead in
+// dir\discs as Disc1, Disc2, Disc3 - the layout MoveDiscIntoFolderGames
+// makes a disc at a time, which the library and autoswap know. False if one
+// couldn't be moved; out is empty for a game of one disc, left as it is.
+static bool GatherRarDiscs(const char *dir, const char *imageDir, char *out, size_t outSize)
+{
+    out[0] = '\0';
+    char from[400], to[400];
+    _snprintf(from, sizeof(from), "%s\\Disc2\\default.xex", imageDir);
+    from[sizeof(from) - 1] = '\0';
+    if (!PathExists(from))
+        return true;
+
+    _snprintf(out, outSize, "%s\\discs", dir);
+    out[outSize - 1] = '\0';
+    CreateDirectoryA(out, NULL);
+    for (int disc = 9; disc >= 1; --disc) // the first last: the others are in it
+    {
+        if (disc > 1)
+            _snprintf(from, sizeof(from), "%s\\Disc%d", imageDir, disc);
+        else
+            _snprintf(from, sizeof(from), "%s", imageDir);
+        _snprintf(to, sizeof(to), "%s\\Disc%d", out, disc);
+        from[sizeof(from) - 1] = to[sizeof(to) - 1] = '\0';
+        if (PathExists(from) && !MoveFileA(from, to))
+        {
+            dprintf("[game] couldn't move %s to %s (error %lu)\n", from, to, GetLastError());
+            return false;
+        }
+    }
+    return true;
+}
+
 // imageDir holds the game's files; they become <drive>:\Games\<name>, beside
 // any game of the same name already there rather than over it - or, for one
 // disc of several, <drive>:\Games\<name>\Disc<N>.
@@ -2799,8 +3404,11 @@ static void FinishFolderGame(GameJob *job, const char *gamesPath, const char *di
         return;
     }
 
-    char target[160];
-    if (!MoveDiscIntoFolderGames(gamesPath, req.name, discNumber, discCount, imageDir, target, sizeof(target)))
+    char target[160], discs[400] = "";
+    const bool gathered = titleId != 0 || GatherRarDiscs(dir, imageDir, discs, sizeof(discs));
+    const bool everyDisc = discs[0] != '\0';
+    if (!gathered || !MoveDiscIntoFolderGames(gamesPath, req.name, discNumber, discCount,
+                                              everyDisc ? discs : imageDir, target, sizeof(target)))
     {
         EndStaging(dir, false);
         FinishLocked(job, QUEUE_OUTCOME_FAILED, Tr(STR_COULDNT_WRITE_THE_GAME),
@@ -2809,6 +3417,19 @@ static void FinishFolderGame(GameJob *job, const char *gamesPath, const char *di
     }
     dprintf("[game] installed as a folder game: %s\n", target);
     EndStaging(dir, false);
+    if (titleId == 0)
+    {
+        // A RAR of files, with no disc read to say which game it is: its
+        // default.xex does.
+        GodTitleInfo info;
+        _snprintf(xex, sizeof(xex), "%s\\%sdefault.xex", target, everyDisc ? "Disc1\\" : "");
+        xex[sizeof(xex) - 1] = '\0';
+        if (GodReadExecutableFile(xex, &info) == GOD_OK)
+        {
+            titleId = info.titleId;
+            mediaId = info.mediaId;
+        }
+    }
 
     // Noted with its folder, so the Store can tell which version it is - and
     // what to remove when another version replaces it.
@@ -2875,7 +3496,7 @@ static void InstallDiscAsFolder(GameJob *job, GodSource *image, const GodImageIn
     ConvertProgress progress;
     progress.job = job;
     progress.started = GetTickCount();
-    SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_INSTALLING), 0, info.usedSize, 0);
+    SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_INSTALLING), 0, info.usedSize);
 
     GodTimings timings;
     memset(&timings, 0, sizeof(timings));
@@ -3003,7 +3624,7 @@ static void InstallOwnAddOns(GameJob *job, GodSource *image, const GodImageInfo 
     progress.base = info.usedSize; // after the package, on the same bar
     progress.total = info.usedSize + info.contentBytes;
     progress.phase = Tr(STR_INSTALLING_ADD_ONS);
-    SetPhase(job, GAME_STEP_INSTALLING, progress.phase, progress.base, progress.total, 0);
+    SetPhase(job, GAME_STEP_INSTALLING, progress.phase, progress.base, progress.total);
     GodTimings timings;
     memset(&timings, 0, sizeof(timings));
     GodResult result;
@@ -3043,7 +3664,7 @@ static void InstallContentDisc(GameJob *job, GodSource *image, const GodImageInf
     ConvertProgress progress;
     progress.job = job;
     progress.started = GetTickCount();
-    SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_INSTALLING), 0, info.contentBytes, 0);
+    SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_INSTALLING), 0, info.contentBytes);
 
     GodTimings timings;
     memset(&timings, 0, sizeof(timings));
@@ -3234,7 +3855,7 @@ static void InstallMergedDisc(GameJob *job, GodSource *image, const GodImageInfo
     ConvertProgress progress;
     progress.job = job;
     progress.started = GetTickCount();
-    SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_INSTALLING), 0, info.usedSize, 0);
+    SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_INSTALLING), 0, info.usedSize);
 
     GodTimings timings;
     memset(&timings, 0, sizeof(timings));
@@ -3337,23 +3958,322 @@ static void InstallMergedDisc(GameJob *job, GodSource *image, const GodImageInfo
     FinishLocked(job, QUEUE_OUTCOME_INSTALLED, Tr(STR_INSTALLED), Tr(STR_PLAY_IT_FROM_OMNI360_OR), true);
 }
 
-static void RunJob(GameJob *job, const char *gamesPath)
+// ---------------------------------------------------------------------------
+// Installing while it downloads
+// ---------------------------------------------------------------------------
+//
+// Every byte of a download is unpacked once as it lands, to check it against
+// the zip's CRC. That pass also hands the image to a GodStreamWriter
+// (GodConvert.h), which writes the game's package in the staging folder
+// beside the pieces. Once the last byte is in and the CRC matches, the package
+// is moved into the games folder, which takes a moment, where unpacking it all
+// a second time took as long as half the download.
+//
+// The pieces stay until the end all the same. They're what a pause, a lost
+// connection or a power cut carries on from - the package is then written
+// again from its start, as its pieces are read back - and what the disc is
+// installed from the old way when it isn't one to install as a package:
+// a compilation, a content disc, one that merges into another. Which it is
+// shows once the disc's file table has come by (WantPackage), on some discs
+// only at the very end.
+
+struct StreamedPackage
+{
+    GameJob *job;
+    std::auto_ptr<GodStreamWriter> writer; // none: the game is installed once it's all here
+    volatile bool alone;                   // the disc is known, and needs nothing but its package
+
+    explicit StreamedPackage(GameJob *job_) : job(job_), alone(false) { Say(false); }
+
+    // allHere: all downloaded before it's unpacked, ahead of its turn
+    // (DownloadAhead).
+    void Begin(const char *dir, unsigned long long imageSize, bool allHere);
+
+    // Whatever was written and not installed is deleted. The job still says
+    // it installs as it downloads: a paused one keeps its place on the bar.
+    void End() { writer.reset(); }
+
+    // Which the job's words go by, and its bar: with little left to install
+    // after the download, unless that's all there is left to do.
+    void Say(bool streaming, bool allHere = false)
+    {
+        EnterCriticalSection(&g_lock);
+        job->streaming = streaming;
+        job->snap.installsAsItComes = streaming && !allHere;
+        LeaveCriticalSection(&g_lock);
+    }
+};
+
+static bool InstallsAsPackage(const GodImageInfo &info)
+{
+    if (IsCompilationDisc(info.title.titleId) || MergedDiscGameFor(info.title.titleId) != NULL)
+        return false;
+    return !GodIsContentDisc(info) && !InstallDiscAsFolderGame(info.title);
+}
+
+// On the writer's thread, once the disc is known.
+static bool WantPackage(const GodImageInfo &info, void *context)
+{
+    const bool wanted = InstallsAsPackage(info);
+    dprintf("[game] the disc is title %08lX, media %08lX, %I64u bytes to install - %s\n", info.title.titleId,
+            info.title.mediaId, info.outputSize,
+            wanted ? "installing it as it downloads" : "not as a package, so once it's all here");
+    StreamedPackage *package = (StreamedPackage *)context;
+    if (!wanted)
+        package->Say(false);
+    package->alone = wanted && !MayHaveOwnAddOns(info); // InstallOwnAddOns reads the image
+    return wanted;
+}
+
+void StreamedPackage::Begin(const char *dir, unsigned long long imageSize, bool allHere)
+{
+    char packageDir[340];
+    _snprintf(packageDir, sizeof(packageDir), "%s\\package", dir);
+    packageDir[sizeof(packageDir) - 1] = '\0';
+    writer.reset(new GodStreamWriter(packageDir, imageSize, WantPackage, this));
+    const bool started = writer->Start();
+    MEMORYSTATUS memory;
+    GlobalMemoryStatus(&memory);
+    if (started)
+        dprintf("[game] installing it as it downloads, if it's one to install as a package (%lu MB of memory free)\n",
+                (unsigned long)(memory.dwAvailPhys / (1024 * 1024)));
+    else
+    {
+        dprintf("[game] couldn't start installing it as it downloads (%lu MB of memory free) - it installs once it's "
+                "all here\n",
+                (unsigned long)(memory.dwAvailPhys / (1024 * 1024)));
+        writer.reset();
+    }
+    Say(started, allHere);
+}
+
+// Its last byte is in, and checked. If the package came to nothing, it's gone.
+static GodResult CompletePackage(StreamedPackage &package, GodImageInfo *info)
+{
+    const GodResult result = package.writer->Complete(info);
+    const GodTimings &t = package.writer->Timings();
+    if (result != GOD_CANCELLED) // not one to install as a package, and WantPackage has said so
+        dprintf("[game] the package written as it came: %s - waiting for it %.0fs, hashing %.0fs, writing %.0fs\n",
+                GodResultText(result), t.readMs / 1000.0, t.hashMs / 1000.0, t.writeMs / 1000.0);
+    if (result != GOD_OK)
+    {
+        package.End();
+        package.Say(false);
+    }
+    return result;
+}
+
+// The unpacked image, on its way to the game's package, and written as pieces
+// the size of the download's for a StoredSource to read back - FATX can't hold
+// a file of 4GB or more.
+//
+// The pieces are for a disc that isn't installed as a package, or not only as
+// one (StreamedPackage::alone). Once it's known that this one is, there are no
+// more, and those there were are deleted: with the package and the download on
+// the same drive, they were most of its work. With them DiRT 2, 5.2 GB, had 1.5
+// unpacked when the last of it was down; without, it was installed a minute and
+// a half after (2026-12-30).
+//
+// room is how much of the image the drive can take beside all of the download
+// and the package. Past that, the download goes as it's unpacked - and with it
+// the way back if the package comes to nothing, so the image is then kept.
+class ImagePieceWriter : public RarUnpackOutput
+{
+public:
+    // package, if there is one, is written as the image comes by.
+    ImagePieceWriter(ZipPieces *image_, StreamedPackage *package_, DownloadingRar *rar_, unsigned long long room_)
+        : image(image_), package(package_), rar(rar_), room(room_), written(0), dropped(false), file(NULL), index(0),
+          inPiece(0), buffer(NULL)
+    {
+        buffer = malloc(BUFFER_SIZE);
+    }
+
+    ~ImagePieceWriter()
+    {
+        Close();
+        free(buffer);
+    }
+
+    // The package is all there is.
+    bool Dropped() const { return dropped; }
+
+    bool Write(const void *data, unsigned long len)
+    {
+        const unsigned char *p = (const unsigned char *)data;
+        if (package != NULL && package->writer.get() != NULL)
+        {
+            package->writer->Feed(p, len);
+            if (!dropped && package->alone && rar->Keeping())
+                Drop();
+        }
+        if (dropped)
+            return true;
+        if (written + len > room && rar->Keeping())
+        {
+            dprintf("[game] no room for the image beside the download, which goes as it's unpacked\n");
+            rar->LetGo();
+        }
+
+        while (len > 0)
+        {
+            if (file == NULL || inPiece == PIECE_SIZE)
+            {
+                if (file != NULL)
+                {
+                    bool ok = (fclose(file) == 0);
+                    file = NULL;
+                    index++;
+                    if (!ok)
+                        return false;
+                }
+                char path[300];
+                image->PiecePath(index, path, sizeof(path));
+                file = fopen(path, "wb");
+                if (file == NULL)
+                    return false;
+                if (buffer != NULL)
+                    setvbuf(file, (char *)buffer, _IOFBF, BUFFER_SIZE);
+                inPiece = 0;
+            }
+
+            unsigned long take = (unsigned long)(PIECE_SIZE - inPiece);
+            if (take > len)
+                take = len;
+            {
+                DriveTurn turn;
+                if (fwrite(p, 1, take, file) != take)
+                    return false;
+            }
+            p += take;
+            len -= take;
+            inPiece += take;
+            written += take;
+        }
+        return true;
+    }
+
+    bool Close()
+    {
+        if (file == NULL)
+            return true;
+        bool ok = (fclose(file) == 0);
+        file = NULL;
+        return ok;
+    }
+
+private:
+    enum { BUFFER_SIZE = 4 * 1024 * 1024 };
+
+    void Drop()
+    {
+        const bool any = file != NULL;
+        Close();
+        for (unsigned long i = 0; any && i <= index; ++i)
+        {
+            char path[300];
+            image->PiecePath(i, path, sizeof(path));
+            DeleteFileA(path);
+        }
+        dropped = true;
+        dprintf("[game] the package is all that's needed: no image, after %I64u MB of it\n", written / (1024 * 1024));
+    }
+
+    ZipPieces *image;
+    StreamedPackage *package;
+    DownloadingRar *rar;
+    unsigned long long room, written;
+    bool dropped;
+    FILE *file;
+    unsigned long index;
+    unsigned long long inPiece;
+    void *buffer;
+};
+
+// A game's download, under way: what was found out before it started, and what
+// it's running with. Started by the installer when the game's turn comes, or
+// before that by DownloadAhead, and installed from by InstallDownload.
+struct GameDownload
+{
+    Download d;
+    ConnectionArgs args[MAX_CONNECTIONS];
+    HANDLE threads[MAX_CONNECTIONS];
+    int started;
+    bool viaHelper;
+
+    ZipMember member;
+    unsigned long long dataStart;
+    bool isRar, hasCrc, compressedRar, folderGame;
+    bool keepRar; // a folder game's RAR's pieces, until the game is in
+    unsigned long long imageRoom; // for a compressed RAR's image (ImagePieceWriter)
+
+    char dir[320], imageDir[340]; // its staging folder, and a compressed RAR's image in it
+    char note[STAGING_NOTE_MAX];
+    std::auto_ptr<ZipPieces> pieces, imagePieces;
+    bool *wasStaged; // the pieces that were here before this run
+    unsigned long long stagedBytes;
+    InflatePoint *savedPoints; // not NULL: the whole zip was here and indexed
+    int savedCount;
+
+    // The drive when it started, and the most it takes until it's installed.
+    unsigned long long freeAtStart, spaceNeeded;
+
+    GameDownload() : started(0), wasStaged(NULL), stagedBytes(0), savedPoints(NULL), savedCount(0), freeAtStart(0),
+                     spaceNeeded(0) {}
+};
+
+static bool SameDrive(const char *a, const char *b)
+{
+    const char *colon = strchr(a, ':');
+    return colon != NULL && _strnicmp(a, b, colon - a + 1) == 0;
+}
+
+// Whether a game can download to gamesPath's drive while beside, going to
+// besidePath, is still being installed. It has toFetch to download, and takes
+// spaceNeeded by the time it's installed itself. A gigabyte over, as something
+// else may be downloading too, and running out would cost both of them.
+static bool RoomBeside(const GameDownload &beside, const char *besidePath, const char *gamesPath,
+                       unsigned long long toFetch, unsigned long long spaceNeeded)
+{
+    const unsigned long long margin = 1024ULL * 1024 * 1024;
+    unsigned long long now = 0;
+    if (!DriveFreeSpace(gamesPath, &now))
+        return false;
+    if (!SameDrive(besidePath, gamesPath))
+        return now >= spaceNeeded + margin;
+
+    // The most there is at once: everything beside takes and this download;
+    // then, with beside's own download deleted, the game it became and
+    // everything this one takes. Nothing of this one is unpacked before that.
+    return now >= toFetch + margin && beside.freeAtStart >= beside.spaceNeeded + toFetch + margin &&
+           beside.freeAtStart >= beside.member.unpacked + spaceNeeded + margin;
+}
+
+// Finds a game's file and starts its connections. NULL when that came to
+// nothing, with the job finished (or paused) and saying why.
+//
+// beside is the game being installed meanwhile, for one started ahead of its
+// turn, and besidePath where that goes. Without the room for both, this one
+// goes back to waiting.
+static GameDownload *StartDownload(GameJob *job, const char *gamesPath, const GameDownload *beside = NULL,
+                                   const char *besidePath = NULL, int besideId = 0)
 {
     PcHelperSetThreadBypass(true); // a disc game picks the helper itself, below
     const GameRequest &req = job->request;
     const char *auth = job->auth;
 
-    SetPhase(job, GAME_STEP_FINDING, Tr(STR_STARTING), 0, 0, 0);
+    SetPhase(job, GAME_STEP_FINDING, Tr(STR_STARTING), 0, 0);
 
     char encodedZip[700];
     if (!UrlEncodeFormValue(req.zipName, encodedZip, sizeof(encodedZip)))
     {
         FinishLocked(job, QUEUE_OUTCOME_FAILED, Tr(STR_COULDNT_INSTALL), Tr(STR_THE_FILE_NAME_IS_TOO), true);
-        return;
+        return NULL;
     }
     std::string url = std::string("https://archive.org/download/") + req.item + "/" + encodedZip;
 
     // A PC helper on the LAN downloads it for us if there is one (PcHelper.h).
+    while (PcHelperStillLooking() && !Cancelled(job))
+        Sleep(200);
     char helperBase[64], helperToken[64], helperName[64];
     bool viaHelper = PcHelperUrl(helperBase, sizeof(helperBase), helperToken, sizeof(helperToken), helperName,
                                  sizeof(helperName));
@@ -3379,7 +4299,7 @@ static void RunJob(GameJob *job, const char *gamesPath)
     {
         FinishLocked(job, QUEUE_OUTCOME_KEYS_REJECTED, Tr(STR_KEYS_NOT_ACCEPTED),
                      Tr(STR_ARCHIVE_ORG_REFUSED_THE_KEYS), true);
-        return;
+        return NULL;
     }
     if (status != 206 || len < 30)
     {
@@ -3390,11 +4310,12 @@ static void RunJob(GameJob *job, const char *gamesPath)
         TrFormat(detail, sizeof(detail), STR_ARCHIVE_ORG_ANSWERED_HTTP, code);
         detail[sizeof(detail) - 1] = '\0';
         FinishLocked(job, QUEUE_OUTCOME_FAILED, Tr(STR_COULDNT_REACH_ARCHIVE_ORG), detail, true);
-        return;
+        return NULL;
     }
 
-    SetPhase(job, GAME_STEP_FINDING, Tr(STR_FINDING_THE_FASTEST_SERVER), 0, 0, 0);
+    SetPhase(job, GAME_STEP_FINDING, Tr(STR_FINDING_THE_FASTEST_SERVER), 0, 0);
     std::string servers[MAX_SERVERS];
+    DWORD roundTrips[MAX_SERVERS] = {0};
     int serverCount = 1;
     if (viaHelper)
     {
@@ -3415,12 +4336,12 @@ static void RunJob(GameJob *job, const char *gamesPath)
         }
     }
     else
-        serverCount = RankServers(job, url, req.item, encodedZip, auth, req.zipSize, servers, MAX_SERVERS);
+        serverCount = RankServers(job, url, auth, req.zipSize, servers, roundTrips, MAX_SERVERS);
     url = servers[0];
     if (Cancelled(job))
     {
         FinishLocked(job, QUEUE_OUTCOME_CANCELLED, Tr(STR_STOPPED), Tr(STR_NOTHING_WAS_INSTALLED), false);
-        return;
+        return NULL;
     }
 
     // A zip's one member, compressed - or a RAR's, stored.
@@ -3433,6 +4354,7 @@ static void RunJob(GameJob *job, const char *gamesPath)
     bool hasCrc = true;
     bool compressedRar = false;
     bool folderGame = false; // a game's files rather than its disc - see RarUnpackAll
+    bool sizeKnown = true;   // member.unpacked isn't a guess
     if (isRar)
     {
         const RarMemberResult rar = ReadRarMember(url, auth, rarFormat, signatureLen, &member, &dataStart, &hasCrc,
@@ -3444,24 +4366,27 @@ static void RunJob(GameJob *job, const char *gamesPath)
                          : rar == RAR_MEMBER_SPLIT     ? Tr(STR_THIS_RAR_IS_SPLIT_INTO)
                                                        : Tr(STR_THE_RARS_HEADERS_COULDNT_BE),
                          true);
-            return;
+            return NULL;
         }
 
-        // The whole RAR is downloaded and every file in it unpacked, as a
-        // compressed RAR's image is. What it unpacks to isn't known until
-        // its headers are all read, at the end of the download; until then
-        // it's taken as half as big again, which the ZTM games mostly are
-        // well under (Crysis: 3.85GB packed, 4.35GB unpacked).
+        // Every file in the RAR is unpacked as it downloads, as a compressed
+        // RAR's image is. What it unpacks to isn't known until its last
+        // header, at the end of the download, so the Store's list has it. One
+        // it hasn't got is taken as half as big again, which most are under
+        // (Crysis: 3.85GB packed, 4.35GB unpacked).
         if (folderGame)
         {
             if (req.zipSize == 0)
             {
                 FinishLocked(job, QUEUE_OUTCOME_FAILED, Tr(STR_COULDNT_INSTALL), Tr(STR_THE_RARS_SIZE_ISNT_KNOWN), true);
-                return;
+                return NULL;
             }
             _snprintf(member.name, sizeof(member.name), "%s", "(every file)");
             member.packed = req.zipSize;
-            member.unpacked = req.zipSize + req.zipSize / 2;
+            member.unpacked = StoreUnpackedSize(req.item, req.zipName);
+            sizeKnown = member.unpacked != 0;
+            if (!sizeKnown)
+                member.unpacked = req.zipSize + req.zipSize / 2;
         }
     }
     else
@@ -3469,13 +4394,13 @@ static void RunJob(GameJob *job, const char *gamesPath)
         if (!ReadZipDirectory(url, auth, req.zipSize, &member) || member.unpacked == 0)
         {
             FinishLocked(job, QUEUE_OUTCOME_FAILED, Tr(STR_COULDNT_INSTALL), Tr(STR_THE_ZIPS_DIRECTORY_COULDNT_BE), true);
-            return;
+            return NULL;
         }
         if (member.method != 8)
         {
             dprintf("[game] %s: compression method %u isn't deflate\n", req.zipName, (unsigned)member.method);
             FinishLocked(job, QUEUE_OUTCOME_FAILED, Tr(STR_COULDNT_INSTALL), Tr(STR_THE_ZIP_ISNT_COMPRESSED_THE), true);
-            return;
+            return NULL;
         }
 
         // The member's local header - where its compressed data starts. It's at
@@ -3496,7 +4421,7 @@ static void RunJob(GameJob *job, const char *gamesPath)
         if (LE32(local) != 0x04034B50)
         {
             FinishLocked(job, QUEUE_OUTCOME_FAILED, Tr(STR_COULDNT_INSTALL), Tr(STR_THE_ZIPS_FILE_HEADER_IS), true);
-            return;
+            return NULL;
         }
         dataStart = member.localHeader + 30 + LE16(local + 26) + LE16(local + 28);
     }
@@ -3513,11 +4438,10 @@ static void RunJob(GameJob *job, const char *gamesPath)
     StagingNoteText(req, dataStart, member.packed, member.crc, note, sizeof(note));
 
     // What a run before this one left here, if it was downloading this same
-    // file. A compressed RAR's pieces are deleted as the unpacking passes
-    // them, and the unpacking itself can't be picked up part way through, so
-    // those always start over.
+    // file. A compressed RAR's unpacking can't be picked up part way through:
+    // that starts over, and fetches any pieces that had to go (DownloadingRar).
     ReadStagingNote(dir, wasHere, sizeof(wasHere));
-    const bool pickUp = !compressedRar && wasHere[0] != '\0' && strcmp(wasHere, note) == 0;
+    const bool pickUp = wasHere[0] != '\0' && strcmp(wasHere, note) == 0;
     if (!pickUp)
     {
         if (wasHere[0] != '\0')
@@ -3531,14 +4455,23 @@ static void RunJob(GameJob *job, const char *gamesPath)
         if (attrs == (DWORD)-1 || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
         {
             FinishLocked(job, QUEUE_OUTCOME_FAILED, Tr(STR_COULDNT_INSTALL), Tr(STR_THE_STAGING_FOLDER_COULDNT_BE), true);
-            return;
+            return NULL;
         }
     }
     if (!WriteStagingNote(dir, note))
         dprintf("[game] couldn't write the note in %s - this download won't be picked up again\n", dir);
 
-    // --- Download, and index as the pieces land -----------------------------
-    ZipPieces pieces(dir, PIECE_SIZE);
+    // Part of a package, from a run that ended too abruptly to delete it: it's
+    // written again from its start.
+    char stalePackage[340];
+    _snprintf(stalePackage, sizeof(stalePackage), "%s\\package", dir);
+    stalePackage[sizeof(stalePackage) - 1] = '\0';
+    RemoveFolder(stalePackage);
+
+    // --- The download --------------------------------------------------------
+    std::auto_ptr<GameDownload> game(new GameDownload);
+    game->pieces.reset(new ZipPieces(dir, PIECE_SIZE));
+    ZipPieces &pieces = *game->pieces;
 
     const unsigned long pieceCount = (unsigned long)((needed + PIECE_SIZE - 1) / PIECE_SIZE);
     bool *done = (bool *)calloc(pieceCount, sizeof(bool));
@@ -3566,22 +4499,49 @@ static void RunJob(GameJob *job, const char *gamesPath)
     if (haveIndex)
     {
         dprintf("[game] the whole zip is here and indexed (%d restart points) - straight to installing\n", savedCount);
-        SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_INSTALLING), 0, 0, 0);
+        SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_INSTALLING), 0, 0);
     }
     else
         DiscardStagingIndex(dir); // it goes with this download's pieces or not at all
 
     // Room for the zip and the game. The game is at most the image's size;
     // checked again, exactly, once the image says how big the game is. A
-    // compressed RAR is unpacked to an image first, and its download is
+    // compressed RAR is unpacked to an image first, and its download can be
     // deleted as the unpacking passes it: at worst the whole download and the
     // image, or the image and the game. Pieces already staged are space
     // already spent, so only the rest of the download is asked for.
-    const unsigned long long spaceNeeded = compressedRar
-        ? (needed > member.unpacked ? needed : member.unpacked) + member.unpacked
-        : (needed - stagedBytes) + member.unpacked;
+    unsigned long long spaceNeeded =
+        (compressedRar && needed < member.unpacked ? member.unpacked : needed) - stagedBytes + member.unpacked;
+
+    // A folder game's files are the game: moved into place, not copied. And
+    // with its download going as it's unpacked (DownloadingRar), what's left
+    // of that is never bigger than what's still to come out of it - so there's
+    // never more here than the game, and the few pieces not let go of yet.
+    if (folderGame)
+        spaceNeeded = sizeKnown ? (needed < member.unpacked ? member.unpacked : needed) - stagedBytes + 3 * PIECE_SIZE
+                                : needed - stagedBytes + member.unpacked;
     unsigned long long freeSpace = 0;
-    if (DriveFreeSpace(gamesPath, &freeSpace) && freeSpace < spaceNeeded + SPACE_MARGIN)
+    const bool freeKnown = DriveFreeSpace(gamesPath, &freeSpace);
+    if (beside != NULL && !RoomBeside(*beside, besidePath, gamesPath, needed - stagedBytes, spaceNeeded))
+    {
+        dprintf("[game] not enough room to download \"%s\" yet - it waits its turn\n", req.name);
+        free(done);
+        free(wasStaged);
+        free(savedPoints);
+        if (stagedPieces == 0)
+            DiscardStaging(dir);
+        EnterCriticalSection(&g_lock);
+        job->notBeside = besideId;
+        job->snap.phase[0] = '\0';
+        // Unless it was stopped or paused just now, which Finish sees to.
+        if (job->cancel || job->pause)
+            Finish(job, QUEUE_OUTCOME_CANCELLED, Tr(STR_STOPPED), Tr(STR_NOTHING_WAS_INSTALLED), false);
+        else
+            job->snap.state = QUEUE_WAITING;
+        LeaveCriticalSection(&g_lock);
+        return NULL;
+    }
+    if (freeKnown && freeSpace < spaceNeeded + SPACE_MARGIN)
     {
         char needText[64] = "", freeText[64] = "", detail[160];
         FormatBytes(spaceNeeded, needText, sizeof(needText));
@@ -3594,14 +4554,15 @@ static void RunJob(GameJob *job, const char *gamesPath)
         if (stagedPieces == 0)
             DiscardStaging(dir); // nothing of worth in it - don't leave it sitting there
         FinishLocked(job, QUEUE_OUTCOME_NO_SPACE, Tr(STR_NOT_ENOUGH_SPACE), detail, true);
-        return;
+        return NULL;
     }
 
     // A compressed RAR's image, unpacked.
     char imageDir[340];
     _snprintf(imageDir, sizeof(imageDir), "%s\\image", dir);
     imageDir[sizeof(imageDir) - 1] = '\0';
-    ZipPieces imagePieces(imageDir, PIECE_SIZE);
+    RemoveFolder(imageDir); // part of one, as with the package
+    game->imagePieces.reset(new ZipPieces(imageDir, PIECE_SIZE));
     if (compressedRar && !CreateDirectoryA(imageDir, NULL))
     {
         free(done);
@@ -3609,25 +4570,41 @@ static void RunJob(GameJob *job, const char *gamesPath)
         free(savedPoints);
         DiscardStaging(dir);
         FinishLocked(job, QUEUE_OUTCOME_FAILED, Tr(STR_COULDNT_INSTALL), Tr(STR_THE_STAGING_FOLDER_COULDNT_BE), true);
-        return;
+        return NULL;
     }
-    Download d;
+    Download &d = game->d;
     for (int i = 0; i < serverCount; ++i)
+    {
         d.servers[i] = servers[i];
+        d.roundTrip[i] = roundTrips[i];
+    }
     d.serverCount = serverCount;
     d.serverAt = 0;
     d.strikes = 0;
+    d.strikeAt = d.leftServerAt = d.serverAway = 0;
     d.helperServer = viaHelper ? 0 : -1;
+    d.fastest = viaHelper && serverCount > 1 ? 1 : 0;
+    d.lookSlot = d.lookServer = -1;
+    d.lookAt = GetTickCount();
+    d.lookWait = 0;
+    d.lookFrom = 0;
+    d.lookBytes = d.lookMoved = 0;
     d.leftHelperAt = 0;
     d.auth = auth;
     d.pieces = &pieces;
     d.total = needed;
     d.pieceCount = pieceCount;
     d.nextPiece = 0;
+    d.active = 0;
+    d.opened = 0;
+    d.handedCount = 0;
     d.done = done;
     d.doneBytes = stagedBytes;
     d.movedBytes = 0;
-    d.failed = false;
+    d.rateStart = GetTickCount();
+    d.rateFrom = 0;
+    d.lastRate = 0;
+    d.failed = d.interrupted = false;
     d.failStatus = 0;
     d.cancel = &job->cancel;
     d.pause = &job->pause;
@@ -3644,133 +4621,185 @@ static void RunJob(GameJob *job, const char *gamesPath)
         d.windowRate[i] = 0;
         d.tooSlow[i] = false;
         d.trickled[i] = false;
+        d.moveOver[i] = false;
     }
 
-    // A zip's image is indexed for reading back out of its deflate stream;
-    // a stored RAR's needs only its CRC, and a compressed one's is checked as
-    // it's unpacked.
-    InflateIndexer *indexer = (isRar || haveIndex) ? NULL : new InflateIndexer(member.unpacked);
-    unsigned long crc = crc32(0L, Z_NULL, 0);
-    unsigned char *chunk = (unsigned char *)malloc(1024 * 1024);
-
-    if (d.done == NULL || wasStaged == NULL || d.pieceReady == NULL || (indexer != NULL && !indexer->Ok()) ||
-        chunk == NULL)
+    if (d.done == NULL || wasStaged == NULL || d.pieceReady == NULL)
     {
         free(d.done);
         free(wasStaged);
         free(savedPoints);
         if (d.pieceReady != NULL)
             CloseHandle(d.pieceReady);
-        delete indexer;
-        free(chunk);
         if (stagedPieces == 0)
             DiscardStaging(dir);
         FinishLocked(job, QUEUE_OUTCOME_FAILED, Tr(STR_COULDNT_INSTALL), Tr(STR_OUT_OF_MEMORY), true);
-        return;
+        return NULL;
     }
 
-    g_download = &d;
+    game->viaHelper = viaHelper;
+    game->member = member;
+    game->dataStart = dataStart;
+    game->isRar = isRar;
+    game->hasCrc = hasCrc;
+    game->compressedRar = compressedRar;
+    game->folderGame = folderGame;
+    memcpy(game->dir, dir, sizeof(game->dir));
+    memcpy(game->imageDir, imageDir, sizeof(game->imageDir));
+    memcpy(game->note, note, sizeof(game->note));
+    game->wasStaged = wasStaged;
+    game->stagedBytes = stagedBytes;
+    game->savedPoints = savedPoints;
+    game->savedCount = savedCount;
+    game->freeAtStart = freeKnown ? freeSpace : 0;
+    game->spaceNeeded = spaceNeeded;
 
-    ConnectionArgs args[MAX_CONNECTIONS];
-    HANDLE threads[MAX_CONNECTIONS];
-    int started = 0;
-    const int connections = viaHelper ? HELPER_CONNECTIONS : CONNECTIONS;
-    for (int i = 0; !haveIndex && i < connections; ++i)
+    // A compressed RAR's download stays until the game is in, if there's room
+    // for it beside what it's unpacked to: a folder game's files, or a disc's
+    // image and the package written from it.
+    const unsigned long long keepNeeds = needed - stagedBytes + member.unpacked * (folderGame ? 1 : 2);
+    game->keepRar = compressedRar && freeKnown && freeSpace >= keepNeeds + SPACE_MARGIN;
+    if (game->keepRar && game->spaceNeeded < keepNeeds)
+        game->spaceNeeded = keepNeeds; // for RoomBeside
+    // Short of that, a disc's RAR still stays if its image turns out not to be
+    // needed before it's this big.
+    game->imageRoom = folderGame ? 0 : game->spaceNeeded - (needed - stagedBytes + member.unpacked);
+
+    d.fromArchive = !viaHelper && !haveIndex;
+    if (d.fromArchive)
+        ArchiveTransferBegin(); // an Arcade game downloading too has half the line
+    d.startedAt = d.endedAt = GetTickCount();
+    d.running = 1; // this thread, until they've all been started
+    EnterCriticalSection(&g_lock);
+    g_download = &d;
+    job->download = &d;
+    LeaveCriticalSection(&g_lock);
+
+    for (int i = 0; !haveIndex && i < MAX_CONNECTIONS; ++i)
     {
-        args[i].d = &d;
-        args[i].slot = i;
-        threads[i] = CreateThread(NULL, 256 * 1024, ConnectionEntry, &args[i], CREATE_SUSPENDED, &d.threadIds[i]);
-        if (threads[i] == NULL)
+        game->args[i].d = &d;
+        game->args[i].slot = i;
+        const HANDLE thread = CreateThread(NULL, 256 * 1024, ConnectionEntry, &game->args[i], CREATE_SUSPENDED,
+                                           &d.threadIds[i]);
+        if (thread == NULL)
             break;
 #ifdef _XBOX
         // TLS decryption is most of a connection's work, so each gets a core
         // of its own: hardware thread 1 (core 0, beside the UI; the disc
         // worker there mostly waits) and 4 (core 2, beside the cover worker).
-        // Core 1 is this thread's, inflating the pieces as they arrive.
-        // Past two they share those two: at a megabyte or two a second each,
+        // Core 1 is the installer's, inflating the pieces as they arrive.
+        // Past two they share those two: at a megabyte or so a second each,
         // decryption is a small part of a hardware thread.
-        XSetThreadProcessor(threads[i], (i % 2 == 0) ? 1 : 4);
+        XSetThreadProcessor(thread, (i % 2 == 0) ? 1 : 4);
 #endif
-        ResumeThread(threads[i]);
-        started++;
-        if (i + 1 < connections)
+        game->threads[game->started++] = thread;
+        InterlockedIncrement(&d.running);
+        ResumeThread(thread);
+        if (i + 1 < MAX_CONNECTIONS)
             Sleep(CONNECTION_STAGGER_MS);
     }
+    if (game->started == 0 && !haveIndex)
+        d.failed = true;
+    ConnectionDone(&d); // this thread's own count
+    return game.release();
+}
 
-    const DWORD downloadStart = GetTickCount();
-    bool indexOk = haveIndex || (started > 0);
+// Unpacks a download as it comes in, and installs it. Whatever comes of it, the
+// job is finished (or paused) at the end, and the download's own memory freed;
+// game itself is the caller's.
+static void InstallDownload(GameJob *job, const char *gamesPath, GameDownload *game)
+{
+    PcHelperSetThreadBypass(true);
+    const GameRequest &req = job->request;
+    Download &d = game->d;
+    ZipPieces &pieces = *game->pieces, &imagePieces = *game->imagePieces;
+    const ZipMember &member = game->member;
+    const unsigned long long dataStart = game->dataStart, needed = d.total;
+    const bool isRar = game->isRar, hasCrc = game->hasCrc, compressedRar = game->compressedRar,
+               folderGame = game->folderGame, stored = isRar && !compressedRar, viaHelper = game->viaHelper;
+    const char *dir = game->dir, *imageDir = game->imageDir, *note = game->note;
+    bool *wasStaged = game->wasStaged;
+    InflatePoint *savedPoints = game->savedPoints;
+    const int savedCount = game->savedCount;
+    const bool haveIndex = (savedPoints != NULL);
+    const bool keepRar = game->keepRar;
+    unsigned long long freeSpace = 0;
+
+    // Stopped or paused already, perhaps before its turn (DownloadAhead):
+    // straight to putting it away.
+    EnterCriticalSection(&g_lock);
+    const bool over = Stopping(&d);
+    LeaveCriticalSection(&g_lock);
+
+    // A zip's image is indexed for reading back out of its deflate stream;
+    // a stored RAR's needs only its CRC, and a compressed one's is checked as
+    // it's unpacked.
+    // Either way it goes to the package on the way, unless the game is known
+    // not to be one: by its title ID, if the Store had it, or the setting.
+    StreamedPackage package(job);
+    if (!over && !haveIndex && !folderGame && !g_installAsFolder && !IsCompilationDisc(req.titleId) &&
+        MergedDiscGameFor(req.titleId) == NULL)
+        package.Begin(dir, member.unpacked, d.doneBytes >= needed);
+    InflateIndexer *indexer = (over || isRar || haveIndex) ? NULL : new InflateIndexer(member.unpacked, package.writer.get());
+    unsigned long crc = crc32(0L, Z_NULL, 0);
+    unsigned char *chunk = (unsigned char *)VirtualAlloc(NULL, READ_CHUNK, MEM_COMMIT, PAGE_READWRITE);
+
+    const DWORD unpackStart = GetTickCount();
+    const bool outOfMemory = (indexer != NULL && !indexer->Ok()) || chunk == NULL;
+    bool indexOk = !over && !outOfMemory && (haveIndex || game->started > 0);
     RarUnpackResult unpacked = RAR_UNPACK_OK;
+    GodImageInfo info;
+    GodResult packaged = GOD_CANCELLED;
 
     if (folderGame && indexOk)
     {
-        DownloadingRar rar(&d, &pieces, job, true, member.unpacked);
+        DownloadingRar rar(&d, &pieces, job, keepRar, member.unpacked);
         unpacked = RarUnpackAll(&rar, imageDir, dprintf);
         rar.Report(true);
         indexOk = !rar.Failed();
-        DWORD unpackSeconds = (GetTickCount() - downloadStart) / 1000;
+        DWORD unpackSeconds = (GetTickCount() - unpackStart) / 1000;
         dprintf("[game] unpacking every file %s after %lu:%02lu (result %d)\n",
                 unpacked == RAR_UNPACK_OK ? "finished" : "stopped", (unsigned long)(unpackSeconds / 60),
                 (unsigned long)(unpackSeconds % 60), (int)unpacked);
     }
     else if (compressedRar && indexOk)
     {
-        DownloadingRar rar(&d, &pieces, job);
-        ImagePieceWriter writer(&imagePieces);
-        unpacked = RarUnpackFrom(&rar, member.name, &writer, NULL, dprintf);
-        if (!writer.Close() && unpacked == RAR_UNPACK_OK)
-            unpacked = RAR_UNPACK_WRITE_FAILED;
-        rar.Report(true);
-        indexOk = !rar.Failed();
-        DWORD unpackSeconds = (GetTickCount() - downloadStart) / 1000;
+        bool noImage = false;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            DownloadingRar rar(&d, &pieces, job, true);
+            ImagePieceWriter writer(&imagePieces, &package, &rar, game->imageRoom);
+            unpacked = RarUnpackFrom(&rar, member.name, &writer, NULL, dprintf);
+            if (!writer.Close() && unpacked == RAR_UNPACK_OK)
+                unpacked = RAR_UNPACK_WRITE_FAILED;
+            rar.Report(true);
+            indexOk = !rar.Failed();
+            noImage = writer.Dropped();
+            if (!noImage || !indexOk || unpacked != RAR_UNPACK_OK)
+                break;
+
+            packaged = CompletePackage(package, &info);
+            if (packaged == GOD_OK)
+                break;
+            // With no image to install it from the other way. All of the
+            // download is still here, so it's unpacked again, for one.
+        }
+        DWORD unpackSeconds = (GetTickCount() - unpackStart) / 1000;
         dprintf("[game] unpacking %s after %lu:%02lu (result %d)\n", unpacked == RAR_UNPACK_OK ? "finished" : "stopped",
                 (unsigned long)(unpackSeconds / 60), (unsigned long)(unpackSeconds % 60), (int)unpacked);
     }
 
+    unsigned long long behindAt = 0; // how far the unpacking was when the download finished
     for (unsigned long index = 0; !compressedRar && !haveIndex && indexOk && index < d.pieceCount; ++index)
     {
         // Wait for this piece, reporting progress meanwhile.
         for (;;)
         {
             EnterCriticalSection(&g_lock);
-            bool ready = d.done[index];
-            bool stop = Stopping(&d);
-            unsigned long long bytes = d.doneBytes;
-            for (int i = 0; i < MAX_CONNECTIONS; ++i)
-                bytes += d.inFlight[i];
+            const bool ready = d.done[index];
             LeaveCriticalSection(&g_lock);
-
-            // A download picked up from an earlier run reads its way back
-            // through what's already here before the first new byte arrives -
-            // the deflate stream can only be indexed from its start. That
-            // reads the drive rather than the network, so it says so, and it
-            // counts how far the reading has got rather than how many bytes
-            // are on the drive: those are all here from the first moment, and
-            // a bar sitting at 100% for several minutes looks like a hang.
-            // The speed is then the drive's; otherwise it's of what this run
-            // has fetched.
-            DWORD ms = GetTickCount() - downloadStart;
-            unsigned long long shown = bytes;
-            unsigned long long rate = 0;
-            if (wasStaged[index])
-            {
-                shown = (unsigned long long)index * PIECE_SIZE;
-                if (shown > needed)
-                    shown = needed;
-                if (ms > 3000)
-                    rate = shown * 1000 / ms;
-            }
-            else
-            {
-                unsigned long long fetched = bytes > stagedBytes ? bytes - stagedBytes : 0;
-                if (ms > 3000)
-                    rate = fetched * 1000 / ms;
-            }
-            SetPhase(job, GAME_STEP_DOWNLOADING,
-                     wasStaged[index] ? Tr(STR_CHECKING_WHATS_ALREADY_DOWNLOADED)
-                     : (job->viaPc = viaHelper && d.serverAt == 0) ? Tr(STR_DOWNLOADING_THROUGH_YOUR_PC)
-                                      : Tr(STR_LIB_DOWNLOADING),
-                     shown, needed, rate);
-
+            const bool stop = !ReportPieces(job, d, (unsigned long long)index * PIECE_SIZE, wasStaged[index],
+                                            viaHelper, &behindAt);
             if (ready || stop)
             {
                 indexOk = ready && !stop;
@@ -3791,35 +4820,36 @@ static void RunJob(GameJob *job, const char *gamesPath)
 
         while (from < to)
         {
-            unsigned long take = (to - from > 1024 * 1024) ? 1024 * 1024 : (unsigned long)(to - from);
-            if (!pieces.Read(from, chunk, take) || (indexer != NULL && !indexer->Feed(chunk, take)))
+            // Up to a multiple of READ_CHUNK, as ZipPieces is quickest at it.
+            unsigned long take = (unsigned long)(READ_CHUNK - from % READ_CHUNK);
+            if (take > to - from)
+                take = (unsigned long)(to - from);
+            bool read;
+            {
+                DriveTurn turn;
+                read = pieces.Read(from, chunk, take);
+            }
+            if (!read || (indexer != NULL && !indexer->Feed(chunk, take)))
             {
                 dprintf("[game] indexing failed at %I64u\n", from);
                 indexOk = false;
                 break;
             }
             if (indexer == NULL)
+            {
                 crc = crc32(crc, chunk, take);
+                if (package.writer.get() != NULL)
+                    package.writer->Feed(chunk, take);
+            }
             from += take;
 
-            // A piece is tens of megabytes, and reading one back takes long
-            // enough that the bar would step rather than move.
-            if (wasStaged[index])
+            // A piece is tens of megabytes, and takes long enough that the bar
+            // would step rather than move, and that a pause or a stop
+            // shouldn't have to wait it out.
+            if (!ReportPieces(job, d, from, wasStaged[index], viaHelper, &behindAt))
             {
-                DWORD ms = GetTickCount() - downloadStart;
-                SetPhase(job, GAME_STEP_DOWNLOADING, Tr(STR_CHECKING_WHATS_ALREADY_DOWNLOADED), from, needed,
-                         ms > 3000 ? from * 1000 / ms : 0);
-
-                // Reading a whole download back takes minutes; a pause or a
-                // stop shouldn't have to wait out the piece it lands in.
-                EnterCriticalSection(&g_lock);
-                bool stop = Stopping(&d);
-                LeaveCriticalSection(&g_lock);
-                if (stop)
-                {
-                    indexOk = false;
-                    break;
-                }
+                indexOk = false;
+                break;
             }
         }
     }
@@ -3832,19 +4862,27 @@ static void RunJob(GameJob *job, const char *gamesPath)
             d.failed = true;
         LeaveCriticalSection(&g_lock);
     }
-    if (started > 0)
-        WaitForMultipleObjects(started, threads, TRUE, INFINITE);
-    for (int i = 0; i < started; ++i)
-        CloseHandle(threads[i]);
-    g_download = NULL;
+    if (game->started > 0)
+        WaitForMultipleObjects(game->started, game->threads, TRUE, INFINITE);
+    for (int i = 0; i < game->started; ++i)
+        CloseHandle(game->threads[i]);
+    EnterCriticalSection(&g_lock);
+    if (g_download == &d) // not the next game's
+        g_download = NULL;
+    job->download = NULL; // SnapFor may be reading it
+    job->live = false;
+    LeaveCriticalSection(&g_lock);
     CloseHandle(d.pieceReady);
     free(d.done);
     free(wasStaged);
-    free(chunk);
+    if (chunk != NULL)
+        VirtualFree(chunk, 0, MEM_RELEASE);
 
-    DWORD downloadSeconds = (GetTickCount() - downloadStart) / 1000;
-    dprintf("[game] downloaded %I64u MB in %lu:%02lu (%I64u MB of pieces finished)\n", d.movedBytes / (1024 * 1024),
-            (unsigned long)(downloadSeconds / 60), (unsigned long)(downloadSeconds % 60), d.doneBytes / (1024 * 1024));
+    const DWORD downloadSeconds = (d.endedAt - d.startedAt) / 1000, allSeconds = (GetTickCount() - d.startedAt) / 1000;
+    dprintf("[game] downloaded %I64u MB in %lu:%02lu (%I64u MB of pieces finished) over %d connections, unpacked by "
+            "%lu:%02lu\n",
+            d.movedBytes / (1024 * 1024), (unsigned long)(downloadSeconds / 60), (unsigned long)(downloadSeconds % 60),
+            d.doneBytes / (1024 * 1024), d.opened, (unsigned long)(allSeconds / 60), (unsigned long)(allSeconds % 60));
 
     const bool imageOk = indexOk && (haveIndex ? true
                                      : compressedRar ? unpacked == RAR_UNPACK_OK
@@ -3862,16 +4900,31 @@ static void RunJob(GameJob *job, const char *gamesPath)
             dprintf("[game] the image didn't check out: finished %d, %I64u of %I64u bytes, crc %08lX (want %08lX)\n",
                     indexer->Finished() ? 1 : 0, indexer->Out(), member.unpacked, indexer->Crc(), member.crc);
         delete indexer;
+        package.End();
 
         // The app closing keeps what's downloaded, and so does a pause - the
         // whole point of one. The user stopping it doesn't. A download that
         // simply failed - archive.org stopping, the keys refused - keeps it
         // too, as it was good as far as it got; one that arrived whole and
         // then failed its checksum does not, as its bytes are the problem.
-        EndStaging(dir, !compressedRar && (cancelled ? (ClosingDown() || Paused(job)) : !indexOk));
+        // Of a compressed RAR on a full drive, it's the pieces not unpacked yet
+        // that are kept (DownloadingRar).
+        if (compressedRar)
+            RemoveFolder(imageDir);
+        EndStaging(dir, cancelled ? (ClosingDown() || Paused(job)) : !indexOk);
 
-        if (cancelled)
+        if (!cancelled && d.interrupted)
+        {
+            dprintf("[game] resumed while it was still pausing - back in line\n");
+            EnterCriticalSection(&g_lock);
+            job->snap.state = QUEUE_WAITING;
+            job->snap.phase[0] = '\0';
+            LeaveCriticalSection(&g_lock);
+        }
+        else if (cancelled)
             FinishLocked(job, QUEUE_OUTCOME_CANCELLED, Tr(STR_STOPPED), Tr(STR_NOTHING_WAS_INSTALLED), false);
+        else if (outOfMemory)
+            FinishLocked(job, QUEUE_OUTCOME_FAILED, Tr(STR_COULDNT_INSTALL), Tr(STR_OUT_OF_MEMORY), true);
         else if (failStatus == 401 || failStatus == 403)
             FinishLocked(job, QUEUE_OUTCOME_KEYS_REJECTED, Tr(STR_KEYS_NOT_ACCEPTED),
                          Tr(STR_ARCHIVE_ORG_REFUSED_THE_KEYS), true);
@@ -3915,8 +4968,21 @@ static void RunJob(GameJob *job, const char *gamesPath)
                        : stored      ? (GodSource *)&storedImage
                                      : (GodSource *)&inflated;
 
-    GodImageInfo info;
-    GodResult result = GodInspect(image, &info);
+    // Most often the package is all written by now. Anything else - a disc
+    // that isn't installed as one, a write that failed - starts from the
+    // image, as it always did.
+    GodResult result = packaged;
+    if (result != GOD_OK && package.writer.get() != NULL)
+        result = CompletePackage(package, &info);
+    const bool streamed = (result == GOD_OK);
+    if (!streamed)
+    {
+        // Reading the disc's file table can take a while, from deep in a zip:
+        // no speed to show for it.
+        if (!haveIndex)
+            SetPhase(job, GAME_STEP_DOWNLOADING, Tr(STR_CHECKING_WHATS_ALREADY_DOWNLOADED), needed, needed);
+        result = GodInspect(image, &info);
+    }
     if (result != GOD_OK)
     {
         // Downloaded whole and checked, but it isn't a disc image this can
@@ -3941,12 +5007,14 @@ static void RunJob(GameJob *job, const char *gamesPath)
     // package it was a tile that did nothing useful.
     const MergedDiscGame *merged = MergedDiscGameFor(info.title.titleId);
     const bool contentDisc = !compilation && merged == NULL && GodIsContentDisc(info);
-    const bool asFolder = !contentDisc && (merged != NULL || InstallDiscAsFolderGame(info.title));
+    // (Not with its package written already: the setting was changed since.)
+    const bool asFolder = !contentDisc && !streamed && (merged != NULL || InstallDiscAsFolderGame(info.title));
     // A play disc's package, and the add-ons it carries for its own game
     // beside it (InstallOwnAddOns): room for both, counted as all of its
     // content folder.
     const unsigned long long installSize = contentDisc ? info.contentBytes
                                            : asFolder  ? info.usedSize
+                                           : streamed  ? info.contentBytes // the package is here already
                                                        : info.outputSize + info.contentBytes;
     dprintf("[game] files %I64u bytes, %I64u of them under content\n", info.fileBytes, info.contentBytes);
     if (contentDisc)
@@ -3965,6 +5033,7 @@ static void RunJob(GameJob *job, const char *gamesPath)
         // won't fit. Kept, so freeing space and choosing it again installs
         // from what's already down rather than fetching it all over again.
         free(points);
+        package.End();
         EndStaging(dir, !compressedRar);
         FinishLocked(job, QUEUE_OUTCOME_NO_SPACE, Tr(STR_NOT_ENOUGH_SPACE), detail, true);
         return;
@@ -3996,7 +5065,8 @@ static void RunJob(GameJob *job, const char *gamesPath)
     // Known before a byte is written: the add-ons that follow it (see
     // InstallOwnAddOns) are on the same bar, so it runs to 100% once.
     progress.total = info.usedSize + (MayHaveOwnAddOns(info) ? info.contentBytes : 0);
-    SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_INSTALLING), 0, progress.total, 0);
+    if (!streamed)
+        SetPhase(job, GAME_STEP_INSTALLING, Tr(STR_INSTALLING), 0, progress.total);
 
     // The game's icon for the package, so the dashboard and Aurora show it.
     // Without one the install goes ahead, with the dashboard's placeholder.
@@ -4010,10 +5080,17 @@ static void RunJob(GameJob *job, const char *gamesPath)
     char packagePath[600] = "";
     GodTimings timings;
     memset(&timings, 0, sizeof(timings));
+    if (streamed)
+    {
+        result = Cancelled(job) ? GOD_CANCELLED
+                                : package.writer->Install(gamesPath, req.name, iconSize > 0 ? icon : NULL, iconSize,
+                                                          packagePath, sizeof(packagePath));
+    }
+    else
     {
         // Decompressing runs on the read-ahead's thread while this one
         // hashes and writes. Scoped so it has finished before the image goes.
-        ReadAheadSource ahead(image, 1024 * 1024, 8);
+        ReadAheadSource ahead(image, 1024 * 1024, 16);
         result = GodConvert(&ahead, info, gamesPath, req.name, iconSize > 0 ? icon : NULL, iconSize,
                             ConvertProgressFn, &progress, packagePath, sizeof(packagePath), &timings);
     }
@@ -4022,7 +5099,7 @@ static void RunJob(GameJob *job, const char *gamesPath)
     DWORD seconds = (GetTickCount() - progress.started) / 1000;
     dprintf("[game] install %s after %lu:%02lu (%lu restarts): %s\n", GodResultText(result),
             (unsigned long)(seconds / 60), (unsigned long)(seconds % 60), inflated.Restarts(), packagePath);
-    if (seconds > 0)
+    if (seconds > 0 && !streamed)
         dprintf("[game] %I64u MB at %.2f MB/s - waiting for data %.0fs, hashing %.0fs, writing %.0fs\n",
                 info.usedSize / (1024 * 1024), (double)info.usedSize / (1024.0 * 1024.0) / (double)seconds,
                 timings.readMs / 1000.0, timings.hashMs / 1000.0, timings.writeMs / 1000.0);
@@ -4038,6 +5115,7 @@ static void RunJob(GameJob *job, const char *gamesPath)
     // download instead: it is whole and checked, and getting it again is the
     // long part.
     free(points);
+    package.End();
     EndStaging(dir, !compressedRar && (result == GOD_WRITE_FAILED ||
                                        (result == GOD_CANCELLED && (ClosingDown() || Paused(job)))));
 
@@ -4065,11 +5143,41 @@ static void RunJob(GameJob *job, const char *gamesPath)
 // The worker
 // ---------------------------------------------------------------------------
 
+// The game being installed. The rest are the one after it, while that
+// downloads ahead of its turn (DownloadAhead): g_aheadGame is NULL while it's
+// being started, or put away after a stop. All under the lock.
+static GameDownload *g_current = NULL;
+static int g_currentId = 0;
+static char g_currentPath[512];
+static GameJob *g_aheadJob = NULL;
+static GameDownload *g_aheadGame = NULL;
+
+// Something changed that either thread may be waiting for.
+static void WakeWorkers()
+{
+    SetEvent(g_wake);
+    SetEvent(g_aheadWake);
+}
+
+// Frees a download, once its job is over. The piece it had open wouldn't have
+// gone with the rest of the staging folder; with that discarded, it can now.
+static void PutAway(GameDownload *game)
+{
+    char dir[320], note[STAGING_NOTE_MAX];
+    memcpy(dir, game->dir, sizeof(dir));
+    delete game;
+    ReadStagingNote(dir, note, sizeof(note));
+    if (note[0] == '\0')
+        RemoveFolder(dir);
+}
+
 static DWORD WINAPI InstallerEntry(LPVOID)
 {
     for (;;)
     {
         GameJob *job = NULL;
+        GameDownload *game = NULL;
+        bool settling = false;
         char gamesPath[512];
 
         EnterCriticalSection(&g_lock);
@@ -4078,12 +5186,25 @@ static DWORD WINAPI InstallerEntry(LPVOID)
             LeaveCriticalSection(&g_lock);
             break;
         }
-        for (int slot; (slot = NextJob(QUEUE_WAITING, 0, false)) >= 0;)
+        if (g_aheadJob != NULL)
+        {
+            // Downloading already: it carries on, and is installed from here.
+            settling = (g_aheadGame == NULL);
+            if (!settling)
+            {
+                job = g_aheadJob;
+                game = g_aheadGame;
+                g_aheadJob = NULL;
+                g_aheadGame = NULL;
+            }
+        }
+        for (int slot; !settling && job == NULL && (slot = NextJob(QUEUE_WAITING, 0, false)) >= 0;)
         {
             job = &g_jobs[slot];
             if (!job->cancel)
             {
                 job->snap.state = QUEUE_ACTIVE;
+                MeterReset(job->meter);
                 break;
             }
             Finish(job, QUEUE_OUTCOME_CANCELLED, Tr(STR_STOPPED), Tr(STR_NOTHING_WAS_INSTALLED), false);
@@ -4093,6 +5214,11 @@ static DWORD WINAPI InstallerEntry(LPVOID)
         CopyGamesPath(job, gamesPath, sizeof(gamesPath));
         LeaveCriticalSection(&g_lock);
 
+        if (settling)
+        {
+            Sleep(100);
+            continue;
+        }
         if (job == NULL)
         {
             WaitForSingleObject(g_wake, INFINITE);
@@ -4100,7 +5226,211 @@ static DWORD WINAPI InstallerEntry(LPVOID)
         }
 
         dprintf("[game] installing \"%s\" from %s/%s\n", job->request.name, job->request.item, job->request.zipName);
-        RunJob(job, gamesPath);
+        if (game != NULL)
+        {
+            // Its room is counted from now, as the game before it has used
+            // what it was going to: what's free, and what it holds already.
+            unsigned long long freeNow = 0;
+            EnterCriticalSection(&g_lock);
+            const unsigned long long here = game->d.doneBytes;
+            LeaveCriticalSection(&g_lock);
+            game->freeAtStart = DriveFreeSpace(gamesPath, &freeNow) ? freeNow + here - game->stagedBytes : 0;
+            dprintf("[game] it started downloading ahead of its turn: %I64u of %I64u MB are here\n",
+                    here / (1024 * 1024), game->d.total / (1024 * 1024));
+        }
+        else
+            game = StartDownload(job, gamesPath);
+        if (game == NULL)
+            continue; // and the job says why
+
+        EnterCriticalSection(&g_lock);
+        g_current = game;
+        g_currentId = job->snap.id;
+        memcpy(g_currentPath, gamesPath, sizeof(g_currentPath));
+        LeaveCriticalSection(&g_lock);
+        SetEvent(g_aheadWake); // it may all be here already
+
+        InstallDownload(job, gamesPath, game);
+
+        EnterCriticalSection(&g_lock);
+        g_current = NULL;
+        LeaveCriticalSection(&g_lock);
+        PutAway(game);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The next game's download, ahead of its turn
+// ---------------------------------------------------------------------------
+//
+// One download nearly fills the console's network port, so two at once would
+// only share it. But a game goes on unpacking and installing after its last
+// byte is in - a minute or two for most -
+// and the network sat idle for all of it. So once the game being installed has
+// all of its bytes, this thread starts the next one's download. When the
+// installer gets to that game it takes the download over as it is, with its
+// connections running.
+//
+// One game ahead and no more, the next in line, and only if the drive has
+// room for both (RoomBeside).
+
+// How far one has got, for its row on the Queue.
+static void ReportAhead(GameJob *job, GameDownload &game)
+{
+    EnterCriticalSection(&g_lock);
+    const Download &d = game.d;
+    const unsigned long long bytes = BytesHere(d, d.total);
+    const bool allHere = d.doneBytes >= d.total;
+    job->viaPc = !allHere && game.viaHelper && d.serverAt == 0;
+
+    if (allHere)
+        SetPhase(job, GAME_STEP_DOWNLOADING, Tr(STR_DOWNLOADED_WAITING_TO_INSTALL), bytes, d.total);
+    else
+        SetPhase(job, GAME_STEP_DOWNLOADING, job->viaPc ? Tr(STR_DOWNLOADING_THROUGH_YOUR_PC) : Tr(STR_LIB_DOWNLOADING),
+                 bytes, d.total, METER_NETWORK, d.movedBytes, d.total - bytes);
+    job->snap.downloadedAhead = allHere;
+    LeaveCriticalSection(&g_lock);
+}
+
+// The next in line, if its download can start now. Under the lock.
+static GameJob *NextAhead()
+{
+    if (g_aheadJob != NULL || g_current == NULL || g_current->d.running > 0 || g_current->d.failed)
+        return NULL;
+    const int slot = NextJob(QUEUE_WAITING, 0, false);
+    if (slot < 0 || g_jobs[slot].cancel || g_jobs[slot].notBeside == g_currentId)
+        return NULL;
+    return &g_jobs[slot];
+}
+
+// What was left in the Queue last time was queued again before the PC helper
+// had been heard, so it was never asked to fetch any of it (EnqueueGame). Now
+// that it has, in the Queue's order: the helper goes by who asked first.
+static void AskPcForQueue()
+{
+    while (PcHelperStillLooking() && !ClosingDown())
+        Sleep(200);
+    for (int after = 0; PcHelperUrl(NULL, 0, NULL, 0, NULL, 0) && !ClosingDown();)
+    {
+        GameJob ask;
+        ask.used = false;
+        EnterCriticalSection(&g_lock);
+        for (int i = 0; i < MAX_GAME_JOBS; ++i)
+        {
+            const GameJob &j = g_jobs[i];
+            if (j.used && (j.snap.state == QUEUE_WAITING || j.snap.state == QUEUE_ACTIVE) && j.snap.id > after &&
+                (!ask.used || j.snap.id < ask.snap.id))
+                ask = j;
+        }
+        LeaveCriticalSection(&g_lock);
+        if (!ask.used)
+            break;
+        after = ask.snap.id;
+        PcHelperPrefetch(ask.request.item, ask.request.zipName, ask.auth);
+        Sleep(1500); // each asks on a thread of its own
+    }
+}
+
+static DWORD WINAPI DownloadAhead(LPVOID)
+{
+    AskPcForQueue();
+    for (;;)
+    {
+        GameJob *job = NULL;
+        GameDownload beside; // only its room
+        char gamesPath[512], besidePath[512];
+        int besideId = 0;
+        float fraction = -1.0f;
+
+        EnterCriticalSection(&g_lock);
+        if (g_shutdown)
+        {
+            LeaveCriticalSection(&g_lock);
+            break;
+        }
+        job = NextAhead();
+        if (job != NULL)
+        {
+            beside.freeAtStart = g_current->freeAtStart;
+            beside.spaceNeeded = g_current->spaceNeeded;
+            beside.member.unpacked = g_current->member.unpacked;
+            besideId = g_currentId;
+            memcpy(besidePath, g_currentPath, sizeof(besidePath));
+            CopyGamesPath(job, gamesPath, sizeof(gamesPath));
+
+            // The game is at least as big as its zip, which may be here
+            // already. If that much doesn't fit there's no need to ask
+            // archive.org about it.
+            if (!RoomBeside(beside, besidePath, gamesPath, 0, job->request.zipSize))
+            {
+                job->notBeside = besideId;
+                dprintf("[game] not enough room to download \"%s\" yet - it waits its turn\n", job->request.name);
+                job = NULL;
+            }
+            else
+            {
+                fraction = job->snap.fraction;
+                job->snap.state = QUEUE_ACTIVE;
+                job->snap.installsAsItComes = job->streaming = false; // from a run before
+                MeterReset(job->meter);
+                g_aheadJob = job;
+                g_aheadGame = NULL;
+            }
+        }
+        LeaveCriticalSection(&g_lock);
+
+        if (job == NULL)
+        {
+            WaitForSingleObject(g_aheadWake, INFINITE);
+            continue;
+        }
+
+        dprintf("[game] downloading \"%s\" while the one before it installs\n", job->request.name);
+        GameDownload *game = StartDownload(job, gamesPath, &beside, besidePath, besideId);
+
+        EnterCriticalSection(&g_lock);
+        g_aheadGame = game;
+        if (game == NULL)
+        {
+            g_aheadJob = NULL;
+            if (job->snap.state == QUEUE_WAITING)
+                job->snap.fraction = fraction; // no room after all: as it was
+        }
+        LeaveCriticalSection(&g_lock);
+        if (game == NULL)
+        {
+            SetEvent(g_wake); // the installer may be waiting to hear
+            continue;
+        }
+
+        // Until the installer takes it, or it stops.
+        bool stopped = false;
+        for (;;)
+        {
+            EnterCriticalSection(&g_lock);
+            const bool taken = (g_aheadGame != game);
+            stopped = !taken && Stopping(&game->d);
+            if (stopped)
+                g_aheadGame = NULL; // it's this thread's to put away
+            else if (!taken)
+                ReportAhead(job, *game);
+            LeaveCriticalSection(&g_lock);
+            if (taken || stopped)
+                break;
+            Sleep(200);
+        }
+        if (!stopped)
+            continue;
+
+        // Paused, stopped or failed. InstallDownload goes no further than
+        // seeing that, and ends the job as it would any other.
+        InstallDownload(job, gamesPath, game);
+        PutAway(game);
+        EnterCriticalSection(&g_lock);
+        g_aheadJob = NULL;
+        LeaveCriticalSection(&g_lock);
+        SetEvent(g_wake);
     }
     return 0;
 }
@@ -4122,7 +5452,8 @@ bool StartGameInstaller(const char *gamesPath)
     SweepStaging(root);
 
     g_wake = CreateEvent(NULL, FALSE, FALSE, NULL);
-    if (g_wake == NULL)
+    g_aheadWake = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (g_wake == NULL || g_aheadWake == NULL)
         return false;
 
     g_thread = CreateThread(NULL, 256 * 1024, InstallerEntry, NULL, CREATE_SUSPENDED, NULL);
@@ -4139,6 +5470,18 @@ bool StartGameInstaller(const char *gamesPath)
 #endif
     g_running = true;
     ResumeThread(g_thread);
+
+    // Without it, games download when their turn comes.
+    g_aheadThread = CreateThread(NULL, 256 * 1024, DownloadAhead, NULL, CREATE_SUSPENDED, NULL);
+    if (g_aheadThread != NULL)
+    {
+#ifdef _XBOX
+        // Not the installer's: that's busy unpacking all the while. Beside
+        // the connections, which wait for this one to start them.
+        XSetThreadProcessor(g_aheadThread, 1);
+#endif
+        ResumeThread(g_aheadThread);
+    }
     dprintf("[game] game installer started\n");
     return true;
 }
@@ -4153,9 +5496,15 @@ bool StopGameInstaller(DWORD timeoutMs)
     for (int i = 0; i < MAX_GAME_JOBS; ++i)
         g_jobs[i].cancel = true;
     LeaveCriticalSection(&g_lock);
-    SetEvent(g_wake);
+    WakeWorkers();
 
+    const DWORD began = GetTickCount();
     bool stopped = (WaitForSingleObject(g_thread, timeoutMs) == WAIT_OBJECT_0);
+    if (stopped && g_aheadThread != NULL)
+    {
+        const DWORD gone = GetTickCount() - began;
+        stopped = (WaitForSingleObject(g_aheadThread, gone < timeoutMs ? timeoutMs - gone : 0) == WAIT_OBJECT_0);
+    }
     if (!stopped)
     {
         dprintf("[game] still running after %lums - leaving anyway\n", timeoutMs);
@@ -4163,6 +5512,9 @@ bool StopGameInstaller(DWORD timeoutMs)
     }
     CloseHandle(g_thread);
     g_thread = NULL;
+    if (g_aheadThread != NULL)
+        CloseHandle(g_aheadThread);
+    g_aheadThread = NULL;
     g_running = false;
     return true;
 }
@@ -4258,7 +5610,7 @@ static GameEnqueueResult EnqueueGame(const GameRequest &request, const char *aut
         PcHelperPrefetch(request.item, request.zipName, authHeader);
 
     if (result == GAME_QUEUED)
-        SetEvent(g_wake);
+        WakeWorkers();
     return result;
 }
 
@@ -4418,6 +5770,9 @@ struct PcQueueTried
     bool seen;
 };
 
+// Set once, before the thread starts: see StartPcQueueSync.
+static PcQueueArcadeFn g_pcArcade = NULL;
+
 static DWORD WINAPI PcQueueEntry(LPVOID param)
 {
     char *auth = (char *)param;
@@ -4501,7 +5856,14 @@ static DWORD WINAPI PcQueueEntry(LPVOID param)
                     if (slot >= 0)
                         continue;
 
-                    const GameEnqueueResult result = EnqueueGameInstall(request, auth);
+                    // An Arcade or indie game is a package, not a disc: the
+                    // disc installer would download it and then refuse it.
+                    bool handled = false;
+                    GameEnqueueResult result = GAME_QUEUE_FULL;
+                    if (g_pcArcade != NULL)
+                        result = g_pcArcade(request.item, request.zipName, auth, &handled);
+                    if (!handled)
+                        result = EnqueueGameInstall(request, auth);
                     if (result == GAME_QUEUED || result == GAME_ALREADY_QUEUED)
                     {
                         slot = -1;
@@ -4541,10 +5903,11 @@ static DWORD WINAPI PcQueueEntry(LPVOID param)
     }
 }
 
-void StartPcQueueSync(const char *authHeader)
+void StartPcQueueSync(const char *authHeader, PcQueueArcadeFn arcade)
 {
     if (!g_running)
         return;
+    g_pcArcade = arcade;
     const size_t size = authHeader != NULL ? strlen(authHeader) + 1 : 1;
     char *auth = (char *)malloc(size);
     if (auth == NULL)
@@ -4566,9 +5929,27 @@ void StartPcQueueSync(const char *authHeader)
 
 // A job's row, with what the PC helper adds: whether it's coming through the
 // PC now, or how much of it the PC has fetched ahead while it waits.
-static QueueJobSnapshot SnapFor(const GameJob &job)
+static QueueJobSnapshot SnapFor(GameJob &job)
 {
+    // Straight from the connections while it downloads: the worker is busy
+    // unpacking for seconds at a time, and what it last said would stand
+    // still for as long.
+    if (job.live && job.download != NULL && job.snap.state == QUEUE_ACTIVE)
+    {
+        const unsigned long long total = job.snap.bytesTotal, bytes = BytesHere(*job.download, total);
+        job.snap.bytesDone = bytes;
+        job.snap.stepFraction = total > 0 ? (float)((double)bytes / (double)total) : -1.0f;
+        job.snap.fraction = JobFraction(job.snap.installsAsItComes ? kStreamedStepShares : kGameStepShares,
+                                        job.snap.step, job.snap.stepFraction);
+        MeterNote(job.meter, GetTickCount(), METER_NETWORK, job.download->movedBytes, total);
+        job.meterLeft = total - bytes;
+    }
+
     QueueJobSnapshot s = job.snap;
+    if (s.state == QUEUE_ACTIVE)
+        MeterRead(job.meter, GetTickCount(), job.meterLeft, &s.bytesPerSec, &s.secondsLeft);
+    else
+        s.bytesPerSec = s.secondsLeft = 0;
     s.viaPc = s.state == QUEUE_ACTIVE && job.viaPc;
     s.pcKnown = false;
     if (s.state == QUEUE_WAITING || s.state == QUEUE_PAUSED)
@@ -4660,12 +6041,12 @@ void CancelGameJob(int id)
             Finish(&job, QUEUE_OUTCOME_CANCELLED, Tr(STR_STOPPED), Tr(STR_NOTHING_WAS_INSTALLED), false);
             LeaveCriticalSection(&g_lock);
             DiscardStaging(dir);
-            SetEvent(g_wake);
+            WakeWorkers();
             return;
         }
     }
     LeaveCriticalSection(&g_lock);
-    SetEvent(g_wake);
+    WakeWorkers();
 }
 
 void PauseGameJob(int id)
@@ -4749,7 +6130,7 @@ void ResumeGameJob(int id)
     if (fetchFile[0] != '\0')
         PcHelperPrefetch(fetchItem, fetchFile, fetchAuth);
     if (woken)
-        SetEvent(g_wake);
+        WakeWorkers();
 }
 
 void RemoveGameJob(int id)

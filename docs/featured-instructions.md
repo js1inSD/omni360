@@ -137,7 +137,10 @@ have said yes to it**. Never add, remove or reorder one while planning games.
 ```
 
 - **repo**: the GitHub repository, `owner/name`. Omni360 installs its
-  **latest release**, so a new version needs no change here.
+  **latest release**, so a new version needs no change here. The Releases
+  workflow looks every release up each hour (`releases.json` on the
+  `store-data` branch) and when `featured.json` changes, so a new version
+  appears in the Store within the hour.
 - **asset**: how the name of the release's file ends. It must match exactly
   one `.zip` or `.7z` file with the whole app in it, in one folder or none.
   Pick an ending that stays the same from release to release. Where two files
@@ -188,15 +191,31 @@ no **kind**, plus:
   ask. Omni360 0.41.0 and older leave such an entry out.
 - **game** can be left out for a port that comes with its game's files
   (Tomb Raider on OpenLara). For a game of several files, **game** is a list
-  of up to four objects like the one above, fetched in order, the first
+  of up to eight objects like the one above, fetched in order, the first
   giving the **name** (Killer Instinct's two MAME zips and two `.chd`
-  discs). Omni360 0.42.0 and older leave a port with a list out, so a port
+  discs). Omni360 0.45.0 and older read four, and leave out a port with more
+  (Ridge Racer Collection's six). Omni360 0.42.0 and older leave a port with a list out, so a port
   those versions can't install (one with a `save_as` in a folder) gives a
   list of one.
+- **xex**: optional, the `.xex` to start when the port has several (see
+  [PC ports](#pc-ports)).
 - **unpack**: the folder inside the release's zip or `.7z` that is the port:
   its contents go straight into **folder**, and files beside it (a
-  `README.txt` at the top) are left out. Left out, it's **folder**. A release that is a bare `.xex` (Majora's Mask 360) is
+  `README.txt` at the top) are left out. Left out, it's **folder**. Ending in
+  `*`, it's the first folder whose name starts with the rest, for a zip whose
+  folder carries its version (`batrider360_*` for `batrider360_v0.43`); apps
+  before 0.46 leave such a port out. A release that is a bare `.xex` (Majora's Mask 360) is
   saved into the folder as it is.
+- **files**: in place of **asset**, for a port released as loose files
+  rather than one archive: a list of up to four file names, fetched in that
+  order and each saved into **folder** as it is. Each comes from the newest
+  of the repo's ten newest releases (pre-releases left out) that has a file
+  of that exact name, for a maker who puts only what changed in each
+  release, as Plants vs. Zombies 2 does:
+  `"files": ["data.pak", "textures.pak", "audio.pak", "default.xex"]`. No
+  **unpack**, **url** or **asset** with it. The Releases workflow leaves
+  such a port to the console, which asks GitHub for the list of releases.
+  Omni360 0.45.0 and older leave it out, as it has no **asset**.
 - **game.url**: Internet Archive's zip of the game, or the game's own file
   (ending in the first type in **take**, and with a **save_as**),
   URL-encoded, under `https://archive.org/download/`. Nothing else is
@@ -229,6 +248,137 @@ no **kind**, plus:
   `python tools/homebrew_art.py make <folder> --box box.jpg --wallpaper fanart.jpg`
   keeps the whole box on the cover, wide or tall. Put the two images'
   addresses in the folder's `source.txt` rather than the files themselves.
+
+### PC ports
+
+`pc_ports`, in `ports.json` beside `featured.json`, is ports made on a PC from the user's own copy of the game, by a
+converter, an installer or a build its maker provides (God of War
+Collection, Isaac, GTA 2's converter). They're on the **Ports** page with a
+**PC REQUIRED** pill, and **A** shows their steps instead of **Install**.
+The entries are the ports', with no **game**, **url** or **unpack**, plus:
+
+```json
+"pc_ports": [
+  { "name": "Grand Theft Auto 2", "author": "MDashK",
+    "repo": "MDashK/Grand-Theft-Auto-2-Recompiled", "asset": "GTA2_X360.zip",
+    "installs": true, "unpack": "Xbox360", "folder": "Grand Theft Auto 2",
+    "description": "...",
+    "pc_steps": "1. On a Windows PC ...\n2. Run Converter\\Gta2Conv.exe ...\n3. Copy ..." }
+]
+```
+
+- **pc_steps**: what to do on the PC, a line a step (`\n` between them),
+  999 bytes at most. Name the files and buttons as the port's README does,
+  and point to "the port's GitHub page" for a long build guide. The details
+  then say where the folder goes: `Ports\<folder>`, so the steps needn't.
+- **asset**: optional, and only for the version and date the details show,
+  unless the entry **installs**.
+- **installs**: `true` where the release has a console part Omni360 can
+  install as any port's (GTA 2's `Xbox360` folder, Balatro's `balatro360`),
+  with **unpack** if it's one folder of the zip; **pc_steps** then say what
+  to add to it from the user's copy. Leave it out where the release is only
+  a PC tool or the `.xex` has to be built.
+- **usb**: `true` for a port that plays from the USB drive its steps make
+  rather than from **Ports** (Halo 360 FPS's installer writes the game to a
+  drive). The details then say to start it from there, instead of where to
+  copy its folder. Not with **installs**.
+- **xex**: for a port whose folder has several `.xex` files and none is
+  `default.xex` (Deus Ex's `DXLauncher.xex` beside its larger
+  `DXEngine.xex`, Ibara's four), the one to start. Install writes it into
+  the folder as `Omni360-xex.txt`, which the library reads before its usual
+  choice (the one named after the folder, else the only one, else the
+  largest). Any port in `ports` can have one too.
+- Omni360 0.45.0 and older don't read `pc_ports`, and leave out anything past
+  the first 64 homebrew and ports.
+
+**Why two files.** Omni360 0.45.0 and older fetch `featured.json` into 64 KB,
+and when it's any bigger they keep the copy they had: the Store stops
+changing on every console (it did for ten hours on 2026-12-29). So
+`pc_ports` and `listed_ports`, which those apps never read, are in
+`ports.json`, and `featured.json` stays under 60 KB, which
+`python tools/featured.py check` enforces.
+
+### Ports with no release
+
+`listed_ports`, also in `ports.json`, is every other port: one whose maker hasn't posted a build
+(only its source, or progress posts). They're on the **Ports** page with a
+grey **NO RELEASE** pill, so the Store lists every port there is, and **A**
+shows what it is and where to follow it.
+
+```json
+"listed_ports": [
+  { "name": "F-Zero X", "author": "Matherzinho",
+    "repo": "Matherzinho/F-Zero-X---Xbox-360-port", "folder": "F-Zero X",
+    "description": "...",
+    "page": "https://github.com/Matherzinho/F-Zero-X---Xbox-360-port" }
+]
+```
+
+- **page**: the maker's own page, `https://`: their GitHub repo, their
+  Internet Archive item, their itch.io page (for a port downloaded there, which
+  the console can't fetch), their Game Jolt page, or their own post on Reddit
+  or Facebook or video on YouTube (check the channel is the maker's). With
+  both a **repo** and a **page**, the page is the one shown. Never a repost (Tokyo Games'
+  MediaFire copies and the like): it can't be checked against the maker's
+  build, and it may carry game data the maker asks not to share. A repost
+  can be a **copy** instead, below, which says what it is.
+- **repo**: optional. With one, the finder looks at the repo on every run,
+  and the Port candidates issue says when it has a release, to move it to
+  `ports` or `pc_ports`.
+- No **asset**, **game**, **url**, **unpack** or **pc_steps**.
+- **copy**: optional, for a port someone other than its maker has built and
+  shares, behind link shorteners (Tokyo Games'). The Store gives it a blue
+  UNOFFICIAL pill in place of NO RELEASE, says in **About** that it isn't an
+  official release, and gives it
+  **Get it from** *by*: the person gets through the shorteners on their
+  phone and pastes the MediaFire address, and the console downloads it from
+  there. Nothing is hosted, and the direct link is never put in this file:
+  that would skip the shorteners the site is paid by.
+  - **by**: who built it, up to 31 bytes: `"Tokyo Games"`.
+  - **post**: their page for it, `https://`, which the phone opens.
+  - **unpack**: optional, the folder in the zip that is the port, which may
+    end in `*` for a name that starts so (`"Hollow Knight PT-BR*"`). Without
+    one, the console takes the folder of the zip's shallowest `default.xex`
+    (or other `.xex`, not a `.dll.xex`). Either way the rest of the zip
+    (their readme, banner and links) is left out. A `.7z` is unpacked whole.
+  - **note**: what to know first, added to **About**: `"Its text is in
+    Brazilian Portuguese."`
+  - **game** and **xex**: optional, as a port's own (see [Ports](#ports)),
+    for a copy that leaves out the game it plays: Pokémon Stadium's copy
+    wants the user's US v1.0 ROM beside it as `pokestadium.us.1.0.z64`, so
+    its **game** fetches that from Internet Archive once the copy is in, and
+    the port isn't installed until it is. Check the copy's readme for what
+    it needs: a recompiled port started without its ROM can hang.
+  Only `.zip` and `.7z` files on MediaFire are taken.
+
+  ```json
+  "copy": { "by": "Tokyo Games",
+            "post": "https://www.tokyogamesrgh.com/post/hollow-knight-...",
+            "note": "Its text is in Brazilian Portuguese." }
+  ```
+
+  Pair a copy with its port by the maker Tokyo's post credits: Tokyo
+  sometimes has two ports of one game.
+- Art as for any port.
+
+After changing `ports`, `pc_ports` or `listed_ports`, run
+`python tools/make_ports_page.py`, which writes [docs/ports.md](ports.md),
+the public list of them all. The Docs workflow fails if the page is out of
+date.
+
+**Finding new ports.** `tools/find_ports.py` searches GitHub and Internet
+Archive (and Reddit's r/360hacks, given a Reddit app key) for ports, looks
+through every repo of the makers already in this file, and
+sorts what it finds by each one's latest release or upload: **Ready to add** has a `.xex` and needs nothing
+done on a PC, **Needs a PC step** has a `.xex`, or a release that builds one,
+but its README or release notes ask for something run on a PC first (God of
+War Collection's installer builds the game on a PC), **No console build yet** is a port with no `.xex` released,
+and **Homebrew, apps and tools** isn't a game. The PC-step guess comes from
+the README's wording, so read the quote it shows. The Port candidates
+workflow runs it daily and keeps the **Port candidates** issue up to date,
+commenting when new ones turn up. A lead that's been looked at and isn't
+wanted goes in `tools/data/ports-seen.txt`, so it stops being listed; ports
+already in this file are skipped by themselves.
 
 Check with `python tools/featured.py check --releases`, which asks GitHub for
 each one's latest release and prints the file it would install. To try a

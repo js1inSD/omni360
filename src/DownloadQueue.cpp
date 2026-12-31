@@ -9,9 +9,11 @@ DESCRIPTION : the download queue - DLC packs and title updates, installed one
 #include "DownloadQueue.h"
 #include "Strings.h" // Tr() - every string the UI shows
 #include "PcHelper.h" // a cancelled pack dropped from the PC, and its progress there
+#include "LocalTransfer.h"
 #include "downloadFile.h" // FormatBytes, DownloadProgressFn
 #include "HttpPlain.h"    // HttpDownloadPlain, for a homebrew mirror
 #include "SevenZip.h"
+#include "TransferMeter.h" // the speed and time left on the Queue
 #include "ZipExtract.h"
 #include "QueueState.h"   // the jobs, kept between runs
 #include "OutputConsole.h"
@@ -22,6 +24,7 @@ DESCRIPTION : the download queue - DLC packs and title updates, installed one
 #include <stdlib.h>
 #include <string.h>
 #include "Featured.h" // NotePortGame, PortGameNoted
+#include "FolderGames.h" // NoteFolderGameExecutable
 
 // Enough for the largest pack seen so far with room to spare; ListDlcMembers
 // stops at this many.
@@ -47,7 +50,8 @@ struct QueueJob
 
     DlcRarMatch pack;          // QUEUE_JOB_DLC_PACK
     TitleUpdateMatch update;   // QUEUE_JOB_TITLE_UPDATE
-    HomebrewJobSpec homebrew;  // QUEUE_JOB_HOMEBREW
+    HomebrewJobSpec homebrew;      // QUEUE_JOB_HOMEBREW
+    LocalTransferRequest local;    // QUEUE_JOB_LOCAL_TRANSFER
     char authHeader[IAS3_AUTH_HEADER_MAX];
     // The Content folder this one installs to - its game's drive's, with
     // "Same drive as the game" on (issue #50). Empty for Settings' one.
@@ -58,6 +62,7 @@ struct QueueJob
     // whole job.
     int fileIndex;
     int fileCount;
+    TransferMeter meter; // the speed and time left, read off as the UI asks
 
     QueueJobSnapshot view; // everything the UI reads; id/kind/state/outcome mirrored in
 };
@@ -115,10 +120,11 @@ static void DriveLabel(const char *path, char *out, size_t outSize, const char *
     }
 }
 
-static void NoSpaceDetail(char *out, size_t outSize, unsigned long long needed, unsigned long long freeSpace)
+static void NoSpaceDetailForPath(const char *path, char *out, size_t outSize,
+                                 unsigned long long needed, unsigned long long freeSpace)
 {
     char drive[16];
-    DriveLabel(g_contentBasePath, drive, sizeof(drive), "the drive");
+    DriveLabel(path != NULL && path[0] != '\0' ? path : g_contentBasePath, drive, sizeof(drive), "the drive");
 
     char neededText[64] = "", freeText[64] = "";
     FormatBytes(needed, neededText, sizeof(neededText));
@@ -126,6 +132,11 @@ static void NoSpaceDetail(char *out, size_t outSize, unsigned long long needed, 
 
     TrFormat(out, outSize, STR_NEEDS_SPACE, neededText, drive, freeText);
     out[outSize - 1] = '\0';
+}
+
+static void NoSpaceDetail(char *out, size_t outSize, unsigned long long needed, unsigned long long freeSpace)
+{
+    NoSpaceDetailForPath(g_contentBasePath, out, outSize, needed, freeSpace);
 }
 
 static void SyncView(QueueJob &job)
@@ -141,7 +152,7 @@ static void SyncView(QueueJob &job)
 // ---------------------------------------------------------------------------
 
 #define QUEUE_STATE_FILE "game:\\QueuedDownloads.txt"
-#define QUEUE_STATE_MAX  (160 * 1024) // 32 jobs, a port with four game files being the longest
+#define QUEUE_STATE_MAX  (160 * 1024) // 32 jobs, a port with eight game files (about 3.5 KB) being the longest
 
 // How many finished rows are kept, the oldest dropped. The jobs still to do
 // are written first and are never dropped for a record's sake.
@@ -199,10 +210,18 @@ static void SaveQueueStateLocked()
             AppendQueueStateText(text, QUEUE_STATE_MAX, &at, "job=homebrew\ntitle=%s\nkind=%s\nfolder=%s\nmirror=%s\n",
                                  job.homebrew.title, job.homebrew.kindFolder, job.homebrew.folder,
                                  job.homebrew.mirror);
+            if (job.homebrew.size > 0)
+                AppendQueueStateText(text, QUEUE_STATE_MAX, &at, "size=%I64u\n", job.homebrew.size);
             for (int u = 0; u < job.homebrew.urlCount && u < HOMEBREW_MAX_URLS; ++u)
+            {
                 AppendQueueStateText(text, QUEUE_STATE_MAX, &at, "url=%s\n", job.homebrew.urls[u]);
+                if (job.homebrew.sizes[u] > 0)
+                    AppendQueueStateText(text, QUEUE_STATE_MAX, &at, "url-size=%I64u\n", job.homebrew.sizes[u]);
+            }
             if (job.homebrew.unpack[0] != '\0')
                 AppendQueueStateText(text, QUEUE_STATE_MAX, &at, "port-unpack=%s\n", job.homebrew.unpack);
+            if (job.homebrew.xex[0] != '\0')
+                AppendQueueStateText(text, QUEUE_STATE_MAX, &at, "port-xex=%s\n", job.homebrew.xex);
             // Each of the game's files from its port-url on.
             for (int g = 0; g < job.homebrew.gameCount && g < PORT_GAME_FILES_MAX; ++g)
             {
@@ -371,8 +390,7 @@ static void SetActivePhase(const char *phase, int step, int stepCount, int fileI
                  (job.pauseRequested && !job.cancelRequested) ? Tr(STR_PAUSING) : phase);
         job.view.bytesDone = 0;
         job.view.bytesTotal = 0;
-        job.view.bytesPerSec = 0;
-        job.view.secondsLeft = 0;
+        MeterRebase(job.meter); // often the next file of several, at much the same speed
         job.view.step = step;
         job.view.stepCount = stepCount;
         SetJobProgress(job, stepFraction);
@@ -390,9 +408,10 @@ static void SetActivePhase(const char *phase, int step, int stepCount, int fileI
 static unsigned long long g_progressBase = 0;
 
 static bool WorkerDownloadProgress(unsigned long long bytesDone, unsigned long long bytesTotal,
-                                   unsigned long long bytesPerSec, unsigned long long secondsRemaining)
+                                   unsigned long long bytesPerSec, unsigned long long)
 {
     bool keepGoing = true;
+    const bool unpacking = ArchiveOrgUnpacking();
 
     bytesDone += g_progressBase;
     if (bytesTotal > 0)
@@ -405,8 +424,11 @@ static bool WorkerDownloadProgress(unsigned long long bytesDone, unsigned long l
 
         job.view.bytesDone = bytesDone;
         job.view.bytesTotal = bytesTotal;
-        job.view.bytesPerSec = bytesPerSec;
-        job.view.secondsLeft = secondsRemaining;
+        // An unpacker that gives no speed has none shown.
+        if (unpacking && bytesPerSec == 0)
+            MeterReset(job.meter);
+        else
+            MeterNote(job.meter, GetTickCount(), unpacking ? 2 : 1, bytesDone, bytesTotal);
 
         // Across the whole job rather than the current file, so the bar moves
         // forward steadily instead of snapping back to zero on each of a
@@ -469,6 +491,26 @@ static void SetKeysRejected(JobResult &result)
     // to try a different one, which will be refused the same way.
     SetResult(result, QUEUE_OUTCOME_KEYS_REJECTED, Tr(STR_KEYS_NOT_ACCEPTED),
               Tr(STR_ARCHIVE_ORG_TURNED_DOWN_YOUR));
+}
+
+// A pack's file as it downloads - and, for a ZIP's member, as it unpacks
+// after (DownloadDlcMember): the phase says which, changed only when it
+// changes. Which file of how many is set before each one.
+static int g_packFile = 0, g_packFiles = 1;
+static bool g_packUnpacking = false;
+
+static bool PackFileProgress(unsigned long long bytesDone, unsigned long long bytesTotal,
+                             unsigned long long bytesPerSec, unsigned long long secondsRemaining)
+{
+    const bool unpacking = ArchiveOrgUnpacking();
+    if (unpacking != g_packUnpacking)
+    {
+        g_packUnpacking = unpacking;
+        if (unpacking)
+            SetActivePhase(Tr(STR_UNPACKING), PACK_STEP_FILES, PACK_STEP_COUNT, g_packFile, g_packFiles,
+                           (float)g_packFile / (float)g_packFiles);
+    }
+    return WorkerDownloadProgress(bytesDone, bytesTotal, bytesPerSec, secondsRemaining);
 }
 
 // Every file inside one pack. What DownloadOnePack in main.cpp used to do on
@@ -596,9 +638,12 @@ static void RunDlcPack(const QueueJob &job, JobResult &result)
             TrFormat(phase, sizeof(phase), STR_DOWNLOADING_FILE_OF, n1, n2);
         phase[sizeof(phase) - 1] = '\0';
         SetActivePhase(phase, PACK_STEP_FILES, PACK_STEP_COUNT, f, memberCount, (float)f / (float)memberCount);
+        g_packFile = f;
+        g_packFiles = memberCount;
+        g_packUnpacking = false;
 
         if (DownloadDlcMember(pack, g_members[f], g_contentBasePath, auth, dprintf,
-                              WorkerDownloadProgress))
+                              PackFileProgress))
         {
             installedNow++;
             continue;
@@ -750,8 +795,18 @@ static void RunTitleUpdate(const QueueJob &job, JobResult &result)
     }
 }
 
-static bool WorkerUnpackProgress(unsigned long long, unsigned long long)
+// Which of a homebrew job's archives is unpacking, for the bar: set before
+// each, on the worker thread, which alone reads them.
+static int g_unpackFile = 0, g_unpackFiles = 0;
+
+// How far through unpacking the archive is - a zip says every megabyte, a
+// 7z after each file. A big one (a port copy's 2 GB) is minutes on the
+// drive, and the bar used to stand still for all of them.
+static bool WorkerUnpackProgress(unsigned long long done, unsigned long long total)
 {
+    if (total > 0)
+        SetActivePhase(Tr(STR_UNPACKING), 0, 1, g_unpackFile, g_unpackFiles,
+                       (float)((double)(done < total ? done : total) / (double)total));
     return !ActiveJobCancelled();
 }
 
@@ -768,10 +823,12 @@ static bool UrlIsZip(const char *url)
     return n >= 4 && _stricmp(url + n - 4, ".zip") == 0;
 }
 
-static bool UrlIsXex(const char *url)
+// A file that isn't an archive - a port's .xex, or one of a port's loose
+// files (Plants vs. Zombies 2's .pak files) - saved as it is.
+static bool UrlIsBareFile(const char *url)
 {
     const size_t n = strlen(url);
-    return n >= 4 && _stricmp(url + n - 4, ".xex") == 0;
+    return !UrlIsZip(url) && !(n >= 3 && _stricmp(url + n - 3, ".7z") == 0);
 }
 
 static unsigned long long FileSizeOf(const char *path)
@@ -812,6 +869,11 @@ static bool RedirectingHost(const char *url)
 
 static int FollowRedirects(const char *url, char *out, size_t outSize)
 {
+    // A file on MediaFire: its page gives the download's own address, which
+    // doesn't last, so it's asked for here each run, as GitHub's is.
+    if (IsMediaFireFileAddress(url))
+        return MediaFireDirectUrl(url, out, outSize);
+
     _snprintf(out, outSize, "%s", url);
     out[outSize - 1] = '\0';
     if (!RedirectingHost(url))
@@ -926,7 +988,7 @@ static bool FetchPortGameFile(const QueueJob &job, const char *dest, const PortG
         _snprintf(nth, sizeof(nth), "%d", index + 1);
     _snprintf(zipPath, sizeof(zipPath), bare ? "%s\\Omni360-game%s.part" : "%s\\Omni360-game%s.zip", dest, nth);
     zipPath[sizeof(zipPath) - 1] = '\0';
-    const unsigned long long staged = FileSizeOf(zipPath);
+    unsigned long long staged = FileSizeOf(zipPath);
 
     // There already - a port installed again keeps the game it had: the
     // first type's file, by the name it's given or, without one, any of
@@ -978,7 +1040,25 @@ static bool FetchPortGameFile(const QueueJob &job, const char *dest, const PortG
     dprintf("[port] %s: %s\n", hb.title, game.url);
     static char server[2048];
     int status = FindArchiveOrgServer(game.url, job.authHeader, server, sizeof(server));
-    if (status == 200 || status == 206)
+
+    // A big one over several connections, as an Arcade game is, unless the
+    // PC helper has it. If that doesn't get all of it, the rest of this
+    // carries on from what it did.
+    bool finished = false;
+    if ((status == 200 || status == 206) && game.zipSize >= staged + SHARED_DOWNLOAD_MIN &&
+        game.zipSize <= SHARED_DOWNLOAD_MAX && !PcHelperWouldRoute(server))
+    {
+        g_progressBase = staged;
+        const int shared = HttpGetRangeShared(server, job.authHeader, staged, game.zipSize - staged, zipPath,
+                                              WorkerDownloadProgress, dprintf);
+        g_progressBase = 0;
+        staged = FileSizeOf(zipPath);
+        finished = staged == game.zipSize || shared == HTTP_STATUS_CANCELLED;
+        if (finished)
+            status = shared;
+    }
+
+    if (!finished && (status == 200 || status == 206))
     {
         char headers[IAS3_AUTH_HEADER_MAX + 64];
         if (staged > 0)
@@ -989,6 +1069,11 @@ static bool FetchPortGameFile(const QueueJob &job, const char *dest, const PortG
         else
             _snprintf(headers, sizeof(headers), "%s", job.authHeader);
         headers[sizeof(headers) - 1] = '\0';
+        // A PC helper that starts part way through takes the rest: the
+        // transfer stops, cut short, and the loop below asks it for the
+        // rest. Only with the size known, to tell a cut-off file from a
+        // whole one.
+        HttpAllowFreshHandoff(game.zipSize > 0);
         g_progressBase = staged;
         status = httpRequestHTTPS(server, HTTP_GET, NULL, headers, zipPath, NULL, NULL, true, NULL, 0, dprintf, 0,
                                   WorkerDownloadProgress, staged > 0);
@@ -1003,6 +1088,21 @@ static bool FetchPortGameFile(const QueueJob &job, const char *dest, const PortG
             status = httpRequestHTTPS(server, HTTP_GET, NULL, job.authHeader, zipPath, NULL, NULL, true, NULL, 0,
                                       dprintf, 0, WorkerDownloadProgress);
         }
+        for (int resume = 0; resume < 3 && game.zipSize > 0 && (status == 200 || status == 206) &&
+                             !ActiveJobCancelled(); ++resume)
+        {
+            const unsigned long long have = FileSizeOf(zipPath);
+            if (have == 0 || have >= game.zipSize)
+                break;
+            dprintf("[port] %I64u of %I64u bytes here - asking for the rest\n", have, game.zipSize);
+            _snprintf(headers, sizeof(headers), "%sRange: bytes=%I64u-\r\n", job.authHeader, have);
+            headers[sizeof(headers) - 1] = '\0';
+            g_progressBase = have;
+            status = httpRequestHTTPS(server, HTTP_GET, NULL, headers, zipPath, NULL, NULL, true, NULL, 0, dprintf,
+                                      0, WorkerDownloadProgress, true);
+            g_progressBase = 0;
+        }
+        HttpAllowFreshHandoff(false);
     }
 
     if (status != 200 && status != 206)
@@ -1139,7 +1239,15 @@ static void RunHomebrew(const QueueJob &job, JobResult &result)
     _snprintf(dest, sizeof(dest), "%s\\%s", hb.kindFolder, hb.folder);
     dest[sizeof(dest) - 1] = '\0';
     CreateDirectoryA(hb.kindFolder, NULL); // the first install of its kind; already there is fine
-    const DWORD kindAttributes = GetFileAttributesA(hb.kindFolder);
+    // The Original Xbox emulator goes on HddX: itself, and a bare drive needs
+    // its separator to be looked up: without it a drive that's there read as
+    // missing, and the emulator couldn't be installed (issue #205).
+    char kindProbe[600];
+    const size_t kindLength = strlen(hb.kindFolder);
+    _snprintf(kindProbe, sizeof(kindProbe), (kindLength > 0 && hb.kindFolder[kindLength - 1] == ':') ? "%s\\" : "%s",
+              hb.kindFolder);
+    kindProbe[sizeof(kindProbe) - 1] = '\0';
+    const DWORD kindAttributes = GetFileAttributesA(kindProbe);
     if (kindAttributes == (DWORD)-1 || (kindAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
     {
         // A drive that isn't there - Hdd1: on a console without one. The
@@ -1274,9 +1382,31 @@ static void RunHomebrew(const QueueJob &job, JobResult &result)
             return;
         }
 
-        // A port released as the .xex itself: saved as it is, under its own
-        // name.
-        if (UrlIsXex(hb.urls[i]))
+        // Short of the size the Store gave: the transfer ended early without
+        // saying so - the PC helper taking over part way through a resumed
+        // one answers 206 as if it were whole. Kept, so installing it again
+        // asks for the rest, rather than unpacked into "not a 7z archive"
+        // (issue #198). Longer than that is no good to carry on from.
+        // The LAN mirror's files aren't held to it.
+        const unsigned long long got = FileSizeOf(archive);
+        const unsigned long long want = hb.sizes[i] > 0 ? hb.sizes[i] : i == 0 ? hb.size : 0;
+        if (want > 0 && got != want && _strnicmp(url, "http://", 7) != 0)
+        {
+            dprintf("[homebrew] %s came down as %I64u bytes of %I64u - %s\n", UrlFileName(url), got, want,
+                    got < want ? "keeping it to carry on from" : "throwing it away");
+            if (got > want)
+                remove(archive);
+            char detail[160];
+            TrFormat(detail, sizeof(detail), got < want ? STR_DOWNLOAD_ENDED_EARLY : STR_DOWNLOAD_TOO_BIG,
+                     UrlFileName(url));
+            detail[sizeof(detail) - 1] = '\0';
+            SetResult(result, QUEUE_OUTCOME_FAILED, Tr(STR_DOWNLOAD_FAILED), detail);
+            return;
+        }
+
+        // A port released as the .xex itself, or as loose files: saved as it
+        // is, under its own name.
+        if (UrlIsBareFile(hb.urls[i]))
         {
             char saved[700];
             _snprintf(saved, sizeof(saved), "%s\\%s", dest, UrlFileName(hb.urls[i]));
@@ -1293,12 +1423,24 @@ static void RunHomebrew(const QueueJob &job, JobResult &result)
             continue;
         }
 
-        SetActivePhase(Tr(STR_UNPACKING), 0, 1, i + 1, hb.urlCount, (float)(i + 1) / (float)hb.urlCount);
+        g_unpackFile = i + 1;
+        g_unpackFiles = hb.urlCount;
+        SetActivePhase(Tr(STR_UNPACKING), 0, 1, i + 1, hb.urlCount, 0.0f);
         int leftOut = 0;
         const char *unpackFolder = hb.unpack[0] != '\0' ? hb.unpack : hb.folder;
         // The ConsoleMods wiki's own uploads, the xefu packs among them, are
         // zips rather than the repo's .7z archives.
         const bool isZip = UrlIsZip(hb.urls[i]);
+        // A port copy's zip (Featured.h) that names no folder: the game's is
+        // the one its .xex is in, and the packer's readme and links around
+        // it are left out.
+        char xexFolder[600];
+        if (isZip && hb.unpack[0] == '\0' && IsMediaFireFileAddress(hb.urls[i]))
+        {
+            if (ZipXexFolder(archive, xexFolder, sizeof(xexFolder)))
+                unpackFolder = xexFolder[0] != '\0' ? xexFolder : NULL;
+            dprintf("[homebrew] the game's .xex is %s\n", xexFolder[0] != '\0' ? "in a folder" : "at the top, or not found");
+        }
         const ZipResult zipped =
             isZip ? ExtractZip(archive, dest, unpackFolder, WorkerUnpackProgress, &leftOut) : ZIP_OK;
         const SevenZipResult unpacked =
@@ -1330,6 +1472,9 @@ static void RunHomebrew(const QueueJob &job, JobResult &result)
         }
     }
 
+    // Which .xex to start, when the maker says: a port's folder may hold
+    // several. Taken away when a release no longer says.
+    NoteFolderGameExecutable(dest, hb.xex);
     if (hb.gameCount > 0 && !FetchPortGame(job, dest, result))
         return;
 
@@ -1346,6 +1491,41 @@ static void RunHomebrew(const QueueJob &job, JobResult &result)
         return;
     }
     SetResult(result, QUEUE_OUTCOME_INSTALLED, Tr(STR_INSTALLED), dest);
+}
+
+static void LocalPhaseAdapter(const char *phase, int fileIndex, int fileCount, float fraction)
+{
+    SetActivePhase(phase, 0, 1, fileIndex, fileCount, fraction);
+}
+
+static void RunLocalTransfer(const QueueJob &job, JobResult &result)
+{
+    EnterCriticalSection(&g_lock);
+    if (g_activeSlot >= 0)
+        g_jobs[g_activeSlot].view.viaPc = true;
+    LeaveCriticalSection(&g_lock);
+
+    char dest[600];
+    char errDetail[160];
+    unsigned long long spaceNeeded = 0, spaceFree = 0;
+    const LocalRunStatus st = RunLocalTransferJob(job.local, WorkerDownloadProgress, ActiveJobCancelled,
+                                                  LocalPhaseAdapter, &g_progressBase,
+                                                  dest, sizeof(dest), errDetail, sizeof(errDetail),
+                                                  &spaceNeeded, &spaceFree);
+    g_progressBase = 0;
+
+    if (st == LOCAL_RUN_OK)
+        SetResult(result, QUEUE_OUTCOME_INSTALLED, Tr(STR_INSTALLED), dest);
+    else if (st == LOCAL_RUN_CANCELLED)
+        SetResult(result, QUEUE_OUTCOME_CANCELLED, Tr(STR_CANCELLED), "");
+    else if (st == LOCAL_RUN_NO_SPACE)
+    {
+        char detail[160];
+        NoSpaceDetailForPath(dest, detail, sizeof(detail), spaceNeeded, spaceFree);
+        SetResult(result, QUEUE_OUTCOME_NO_SPACE, Tr(STR_NOT_ENOUGH_SPACE), detail);
+    }
+    else
+        SetResult(result, QUEUE_OUTCOME_FAILED, Tr(STR_FAILED), errDetail);
 }
 
 // Under the lock. The job's slot stays put while it's active - RemoveQueueJob
@@ -1379,6 +1559,17 @@ static void FinishJob(QueueJob &job, const JobResult &result, bool notify)
     CopyText(job.view.resultDetail, sizeof(job.view.resultDetail), result.detail);
     job.view.phase[0] = '\0';
     SyncView(job);
+
+    // A whole Arcade or indie game on the console now: if it came from the
+    // PC helper's page, the helper drops it there and deletes its copy (an
+    // entry that isn't on the page is left alone). One file of a pack, as the
+    // indie runtime is, isn't the game.
+    if (job.kind == QUEUE_JOB_DLC_PACK && job.pack.only[0] == '\0' && job.pack.item[0] != '\0' &&
+        (result.outcome == QUEUE_OUTCOME_INSTALLED || result.outcome == QUEUE_OUTCOME_ALREADY_INSTALLED))
+        PcHelperGameDone(job.pack.item, job.pack.filename);
+    if (job.kind == QUEUE_JOB_LOCAL_TRANSFER && result.outcome == QUEUE_OUTCOME_INSTALLED &&
+        job.local.id[0] != '\0')
+        PcHelperLocalDone(job.local.id);
 
     // One fewer job for the next run to pick up - unless this is the app
     // closing, which SaveQueueStateLocked sits out.
@@ -1415,6 +1606,7 @@ static DWORD WINAPI WorkerEntry(LPVOID)
         if (slot >= 0)
         {
             g_jobs[slot].state = QUEUE_ACTIVE;
+            MeterReset(g_jobs[slot].meter);
             SyncView(g_jobs[slot]);
             g_activeSlot = slot;
             work = g_jobs[slot];
@@ -1440,6 +1632,8 @@ static DWORD WINAPI WorkerEntry(LPVOID)
             RunDlcPack(work, result);
         else if (work.kind == QUEUE_JOB_HOMEBREW)
             RunHomebrew(work, result);
+        else if (work.kind == QUEUE_JOB_LOCAL_TRANSFER)
+            RunLocalTransfer(work, result);
         else
             RunTitleUpdate(work, result);
 
@@ -1686,6 +1880,55 @@ EnqueueResult EnqueueTitleUpdate(const TitleUpdateMatch &update, const char *gam
                                  const char *authHeader, const char *contentBase)
 {
     return Enqueue(QUEUE_JOB_TITLE_UPDATE, NULL, &update, gameName, titleId, authHeader, NULL, false, contentBase);
+}
+
+EnqueueResult EnqueueLocalTransfer(const LocalTransferRequest &req)
+{
+    if (!g_running)
+        return ENQUEUE_UNAVAILABLE;
+
+    EnterCriticalSection(&g_lock);
+
+    for (int i = 0; i < MAX_QUEUE_JOBS; ++i)
+    {
+        if (g_jobs[i].used && g_jobs[i].state != QUEUE_FINISHED &&
+            g_jobs[i].kind == QUEUE_JOB_LOCAL_TRANSFER &&
+            strcmp(g_jobs[i].local.id, req.id) == 0)
+        {
+            LeaveCriticalSection(&g_lock);
+            return ENQUEUE_ALREADY_QUEUED;
+        }
+    }
+
+    int slot = FreeSlot();
+    if (slot < 0)
+    {
+        LeaveCriticalSection(&g_lock);
+        return ENQUEUE_FULL;
+    }
+
+    QueueJob &job = g_jobs[slot];
+    memset(&job, 0, sizeof(job));
+
+    job.used = true;
+    job.id = g_nextId++;
+    job.sequence = g_nextSequence++;
+    job.kind = QUEUE_JOB_LOCAL_TRANSFER;
+    job.state = QUEUE_WAITING;
+    job.outcome = QUEUE_OUTCOME_NONE;
+    job.local = req;
+
+    job.view.titleId = req.titleId[0] != '\0' ? strtoul(req.titleId, NULL, 16) : 0UL;
+    CopyText(job.view.gameName, sizeof(job.view.gameName), req.name);
+    CopyText(job.view.title, sizeof(job.view.title), req.name);
+    job.view.viaPc = true;
+    job.view.bytesTotal = req.size;
+    job.view.fraction = -1.0f;
+    SyncView(job);
+
+    LeaveCriticalSection(&g_lock);
+    SetEvent(g_wake);
+    return ENQUEUE_ADDED;
 }
 
 static EnqueueResult EnqueueHomebrewSpec(const HomebrewJobSpec &spec, bool paused, const char *authHeader)
@@ -1962,8 +2205,14 @@ void RestoreDownloadQueue(const char *authHeader)
                 CopyText(job.homebrew.mirror, sizeof(job.homebrew.mirror), value);
             else if (strcmp(key, "url") == 0 && job.homebrew.urlCount < HOMEBREW_MAX_URLS)
                 CopyText(job.homebrew.urls[job.homebrew.urlCount++], sizeof(job.homebrew.urls[0]), value);
+            else if (strcmp(key, "size") == 0)
+                job.homebrew.size = _strtoui64(value, NULL, 10);
+            else if (strcmp(key, "url-size") == 0 && job.homebrew.urlCount > 0)
+                job.homebrew.sizes[job.homebrew.urlCount - 1] = _strtoui64(value, NULL, 10); // the url before it
             else if (strcmp(key, "port-unpack") == 0)
                 CopyText(job.homebrew.unpack, sizeof(job.homebrew.unpack), value);
+            else if (strcmp(key, "port-xex") == 0)
+                CopyText(job.homebrew.xex, sizeof(job.homebrew.xex), value);
             else if (strcmp(key, "port-url") == 0 && job.homebrew.gameCount < PORT_GAME_FILES_MAX)
                 CopyText(job.homebrew.games[job.homebrew.gameCount++].url, sizeof(job.homebrew.games[0].url), value);
             else if (job.homebrew.gameCount > 0 && strncmp(key, "port-", 5) == 0)
@@ -2052,12 +2301,19 @@ int SnapshotDownloadQueue(QueueJobSnapshot *out, int maxJobs)
 
     for (int i = 0; i < count; ++i)
     {
-        const QueueJob &job = g_jobs[order[i]];
+        QueueJob &job = g_jobs[order[i]];
         out[i] = job.view;
-        // The PC helper: an Arcade game or whole DLC pack coming through it
-        // now, or fetched ahead while it waits. (One job runs at a time, so a
-        // routed transfer going is this one's.)
-        out[i].viaPc = job.state == QUEUE_ACTIVE && job.kind == QUEUE_JOB_DLC_PACK && PcHelperTransferActive();
+        out[i].bytesPerSec = out[i].secondsLeft = 0;
+        if (job.state == QUEUE_ACTIVE && (job.view.bytesDone > 0 || job.view.bytesTotal > 0))
+            MeterRead(job.meter, GetTickCount(),
+                      job.view.bytesTotal > job.view.bytesDone ? job.view.bytesTotal - job.view.bytesDone : 0,
+                      &out[i].bytesPerSec, &out[i].secondsLeft);
+        // The PC helper: an Arcade game, whole DLC pack or port's game coming
+        // through it now, or fetched ahead while it waits. (One job runs at a
+        // time, so a routed transfer going is this one's.)
+        out[i].viaPc = job.state == QUEUE_ACTIVE &&
+                       (job.kind == QUEUE_JOB_DLC_PACK || (job.kind == QUEUE_JOB_HOMEBREW && job.homebrew.gameCount > 0)) &&
+                       PcHelperTransferActive();
         out[i].pcKnown = false;
         if ((job.state == QUEUE_WAITING || job.state == QUEUE_PAUSED) && job.kind == QUEUE_JOB_DLC_PACK &&
             job.pack.only[0] == '\0')

@@ -740,6 +740,7 @@ int EnumerateInstalledGames(const char *contentBasePath, InstalledGame *outGames
                         strncpy(g->packagePath, packagePath, sizeof(g->packagePath) - 1);
                         g->packagePath[sizeof(g->packagePath) - 1] = '\0';
                         g->folder = false;
+                        NoteDiscFromName(*g);
 
                         // The images move into the game, so the library
                         // never has to read this header again.

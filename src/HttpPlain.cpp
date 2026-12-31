@@ -23,6 +23,7 @@ static std::string LogUrl(const char *url)
 }
 #define PLAIN_IO_TIMEOUT_MS     (30 * 1000) // small replies - a stall is a failure well before XboxTLS's 2 minutes
 #define PLAIN_MAX_REDIRECTS     4
+#define PLAIN_RECV_BUFFER       (64 * 1024)
 
 static int SocketRead(void *context, char *buf, int len)
 {
@@ -112,6 +113,12 @@ static SOCKET ConnectFor(const char *url, std::string *request, DWORD timeoutMs 
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (PCSTR)&yes, sizeof(yes));
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (PCSTR)&timeoutMs, sizeof(timeoutMs));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (PCSTR)&timeoutMs, sizeof(timeoutMs));
+
+    // How much may be on its way at once. The console's own 16 KB keeps up
+    // with the PC helper over a cable, a millisecond away; over Wi-Fi, where
+    // it can be tens of them, that is the limit.
+    const int receiveBuffer = PLAIN_RECV_BUFFER;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (PCSTR)&receiveBuffer, sizeof(receiveBuffer));
 
     sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
@@ -415,4 +422,64 @@ int HttpGetToFilePlain(const char *url, const char *extraHeaderLines, const char
     WSACleanup();
     XNetCleanup();
     return (status == 200 && ranged) ? 206 : status;
+}
+
+// Console Status posts JSON to the PC helper with this. The feature idea
+// came from IDIR54.
+int HttpPostPlain(const char *url, const char *body)
+{
+    if (url == NULL)
+        return 0;
+    if (body == NULL)
+        body = "";
+
+    XNetStartupParams xnsp;
+    memset(&xnsp, 0, sizeof(xnsp));
+    xnsp.cfgSizeOfStruct = sizeof(xnsp);
+    xnsp.cfgFlags = XNET_STARTUP_BYPASS_SECURITY;
+    if (XNetStartup(&xnsp) != 0)
+        return 0;
+    WSADATA wsadata;
+    if (WSAStartup(MAKEWORD(2, 2), &wsadata) != 0)
+    {
+        XNetCleanup();
+        return 0;
+    }
+
+    std::string request;
+    SOCKET s = ConnectFor(url, &request);
+    int status = 0;
+    if (s != INVALID_SOCKET)
+    {
+        // ConnectFor writes a GET; rewrite the method and add the JSON body.
+        if (request.compare(0, 4, "GET ") == 0)
+            request.replace(0, 3, "POST");
+        char lengthLine[64];
+        _snprintf(lengthLine, sizeof(lengthLine), "Content-Type: application/json\r\nContent-Length: %u\r\n",
+                  (unsigned)strlen(body));
+        lengthLine[sizeof(lengthLine) - 1] = '\0';
+        request += lengthLine;
+        request += "\r\n";
+        request += body;
+
+        char reply[256];
+        if (SendAll(s, request.c_str(), (int)request.length()))
+        {
+            int have = 0;
+            while (have < (int)sizeof(reply) - 1)
+            {
+                const int n = recv(s, reply + have, (int)sizeof(reply) - 1 - have, 0);
+                if (n <= 0)
+                    break;
+                have += n;
+            }
+            reply[have] = '\0';
+            sscanf(reply, "HTTP/%*d.%*d %d", &status);
+        }
+        closesocket(s);
+    }
+
+    WSACleanup();
+    XNetCleanup();
+    return status;
 }

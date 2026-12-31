@@ -190,6 +190,7 @@ void UiSetCustomColors(const UiCustomColors &colors);
 
 // The wallpaper picker's previews from index on, let go: the list changed.
 void UiForgetWallpaperPreviews(int from);
+void UiForgetHomeWallpaper();
 // The same, without resolving the theme again - for working out swatches.
 void UiSetCustomColorsQuiet(const UiCustomColors &colors);
 void UiGetCustomColors(UiCustomColors *colors);
@@ -1128,6 +1129,14 @@ enum ShellPage
 {
     SHELL_PAGE_HOME,
     SHELL_PAGE_LIBRARY,
+    // In the sidebar only, under Games while View's "More games in the
+    // sidebar" is on (issue #160): Games with one kind's filter, so
+    // shell.page is never these either - see SidebarPage. In the order of
+    // LibraryFilter's kinds.
+    SHELL_PAGE_GAMES_360,
+    SHELL_PAGE_GAMES_XBOX,
+    SHELL_PAGE_GAMES_ARCADE,
+    SHELL_PAGE_GAMES_INDIE,
     // In the sidebar only: main.cpp shows it as the library's page with
     // just the favourites, so shell.page is never this - see SidebarPage.
     SHELL_PAGE_FAVOURITES,
@@ -1164,6 +1173,7 @@ struct ShellSidebar
     int homebrewCount;    // beside Homebrew
     int emulatorsCount;   // beside Emulators
     int portsCount;       // beside Ports
+    int kindCounts[4];    // beside the kinds under Games, from SHELL_PAGE_GAMES_360 on
     int queueCount;       // shown beside Queue; 0 shows nothing
 
     // The download under way, previewed above the storage ring as the
@@ -1212,6 +1222,11 @@ struct ShellSidebar
 // without every caller having to carry it through. They always draw it
 // unfocused - while one of them is up, nothing in the sidebar can be chosen.
 void SetShellSidebar(const ShellSidebar &sidebar);
+
+// Whether the storage ring fits under the pages the last sidebar drawn
+// listed: with the kinds under Games on a 720p screen it gives way, and Down
+// off the last page has nowhere to go.
+bool SidebarStorageFits();
 
 // ---------------------------------------------------------------------------
 // Input
@@ -1877,6 +1892,11 @@ void RenderSettingsFrame(SettingsPageView &view, const UiHint *hints, int hintCo
 // a genre each. Focus on a row's game is STORE_FOCUS_ROWS + row *
 // STORE_ROW_TILES_MAX + its place in the row.
 #define STORE_ROWS_MAX       16
+// A rows page's (StoreRowsView's) rows: more than the front page's, as the
+// Ports page lays every port out a row at a time - 132 of them at 8 across
+// was 17 rows, and the 16th's end was where the A to Z stopped (2026-12-29).
+// Enough for FEATURED_HOMEBREW_MAX at 5 across, and the Homebrew page's rows.
+#define STORE_PAGE_ROWS_MAX  40
 #define STORE_ROW_TILES_MAX  24
 #define STORE_FOCUS_ROWS     (STORE_FOCUS_COLLECTIONS + STORE_CARD_ROWS * STORE_COLLECTIONS_MAX)
 #define STORE_FOCUS_COUNT    (STORE_FOCUS_ROWS + STORE_ROWS_MAX * STORE_ROW_TILES_MAX)
@@ -1984,12 +2004,25 @@ void RenderStoreFrame(StorePageView &view, const UiHint *hints, int hintCount);
 // scroll, its first tile shown, are kept between frames and moved by the
 // Render call so the focused tile is on screen. A tile marked installed
 // carries an INSTALLED pill.
+// What a rows page tile that isn't installed says on its pill.
+enum StoreTilePill
+{
+    STORE_TILE_PILL_NONE,
+    STORE_TILE_PILL_PC_REQUIRED, // made on a PC from your own copy: amber
+    STORE_TILE_PILL_NO_RELEASE,  // nothing to install yet: grey
+    STORE_TILE_PILL_UNOFFICIAL   // no release, but a copy someone else built (Tokyo Games'): blue
+};
+
 struct StoreRowsView
 {
     const char *title;
     const char *subtitle;  // may be NULL
-    StoreRowView rows[STORE_ROWS_MAX];
-    const bool *installed[STORE_ROWS_MAX]; // each row's, a flag a tile; NULL for none
+    StoreRowView rows[STORE_PAGE_ROWS_MAX];
+    const bool *installed[STORE_PAGE_ROWS_MAX]; // each row's, a flag a tile; NULL for none
+    // Each row's: a StoreTilePill a tile, for one that isn't installed - PC
+    // REQUIRED (a Ports page "pc_ports" entry) or NO RELEASE (a
+    // "listed_ports" one). NULL for none.
+    const unsigned char *tilePill[STORE_PAGE_ROWS_MAX];
     int rowCount;
     int focusRow;
     int focusPlace;
@@ -2014,6 +2047,7 @@ struct StoreRowsView
     int featuredCount;
     int featuredFocus;
     const bool *featuredInstalled;
+    const unsigned char *featuredTilePill; // as tilePill, one a featured tile, or NULL
 
     // The rows as one grid - the Ports page's A to Z: a tile's gap between
     // them rather than a label's room, and only a row with a name labelled.
@@ -2187,12 +2221,16 @@ struct StoreGameView
     bool loading;           // the details haven't arrived yet
     bool unavailable;       // nobody has uploaded it: there's nothing to install
     int xboxSupport;        // an Original Xbox game's badge, in place of "No details": STORE_XBOX_*
+    const char *badge;      // or a pill of its own there (a port's PC REQUIRED); NULL for none
+    unsigned long badgeFill;
+    bool nameOnBox;         // its name on the box while there's no cover, as the Store's tiles show it
     const int *screenshots; // their numbers, for STORE_ART_SCREEN + n
     int screenshotCount;
 
     const char *buttons[STORE_GAME_BUTTONS];
     bool buttonDisabled[STORE_GAME_BUTTONS];
     bool versionPicker;        // the Versions button, naming the chosen one, opens a choice: drawn with a chevron
+    const char *versionShort;  // its label in brief, "USA", for a row without the room for all of it; NULL for none
     StoreInstallState install; // how the first button, Install, is drawn
     float installFraction;     // while installing: 0..1, negative when unknown
 
@@ -2217,6 +2255,33 @@ struct StoreGameView
 };
 
 void RenderStoreGameFrame(StoreGameView &view, const UiHint *hints, int hintCount);
+
+// A homebrew item's or a port's page, from the Store or the library, drawn as
+// a game's: its wallpaper and box (its cover key), its name, the facts and
+// where it's from under it, its buttons, and About - all of `about`, as much
+// as fits, A on it showing the rest. Its own loop; B goes back.
+#define STORE_ITEM_BUTTONS 3
+#define STORE_ITEM_Y       STORE_ITEM_BUTTONS // what ShowStoreItemPageUI returns for Y
+struct StoreItemPageView
+{
+    unsigned long artKey;
+    const char *name;
+    const char *meta;     // "by UncreativeXenon  ·  Version 0.1.3  ·  3.42 MB"; may be NULL
+    const char *line;     // under it: "From github.com/..., released 2026-02-12"; may be NULL
+    int pill;             // STORE_TILE_PILL_*, beside the facts, as the tile wears it
+    // Its buttons, left to right; NULL for none past the first. The first
+    // is drawn as Install, green, when firstGreen.
+    const char *buttons[STORE_ITEM_BUTTONS];
+    bool buttonDisabled[STORE_ITEM_BUTTONS];   // greyed out: A does nothing
+    bool buttonShowsAbout[STORE_ITEM_BUTTONS]; // A shows all of About, and the page stays
+    const WCHAR *actionLabels[STORE_ITEM_BUTTONS]; // the footer's A for each
+    bool firstGreen;
+    const WCHAR *yLabel;  // Y's footer label, which returns STORE_ITEM_Y; NULL for none
+    const char *about;
+};
+
+// Which button A was pressed on, STORE_ITEM_Y for Y, or -1 for B.
+int ShowStoreItemPageUI(const StoreItemPageView &v);
 
 // An achievement's picture, at index in the page's order (the row's first,
 // the dialog's all) - ARGB pixels, copied. A different titleId drops the
@@ -2290,6 +2355,7 @@ struct QueueRowView
     unsigned long titleId; // whose box art - found even for a game that isn't in the library
     QueueRowTone tone;
     bool viaPc;           // coming through the PC helper: the numbers are green, and say so
+    bool slim;            // not running: a slim row of name, percentage and status
 };
 
 // A game that finished installing, as a tile in the row across the top of
@@ -2325,6 +2391,7 @@ struct QueuePageView
     int recentFocus;
     int recentScroll;
     bool recentFocused;
+    bool recentHidden;    // set by RenderQueueFrame: the row gave way to the cards this frame
 
     // A line across the top of the page, when something is wrong that no
     // one download can explain - see GetServiceNotice. NULL or "" for none.
@@ -2534,18 +2601,20 @@ void RenderNightFrame(const char *clock, const char *message);
 // ---------------------------------------------------------------------------
 //
 // The Xbox Series sign-in screen: a row of circles, one a profile with its
-// gamer picture and gamertag under it, then Add new and Skip sign in, over
-// the Home wallpaper. main.cpp runs the loop (it waits on the console's own
-// sign-in screen for Add new); this draws a frame of it.
+// gamer picture and gamertag under it, then Add new and (unless switching)
+// Skip sign in, over the Home wallpaper. main.cpp runs the loop (it waits on
+// the console's own sign-in screen for Add new); this draws a frame of it.
 
 #define WHO_PICTURES_MAX 32
 
 struct WhosPlayingView
 {
     const char *const *gamertags; // one a profile
-    int count;                    // profiles; Add new and Skip sign in follow them
-    int focus;                    // 0..count+1
+    int count;                    // profiles; Add new (and Skip sign in when !switching) follow them
+    int focus;                    // 0..count, or 0..count+1 when !switching
     bool waiting;                 // the console's sign-in screen is over it: nothing focused
+    bool switching;               // opened from Home's profile menu: no Skip circle
+    const char *title;            // heading above the row; NULL keeps "Who's playing today?"
 };
 
 // A profile's picture, by its place in the row; NULL pixels clears it, and
@@ -2732,6 +2801,13 @@ int ShowAlertListExUI(const char *heading, const char *message, const char **lab
 int ShowAlertListYActionUI(const char *heading, const char *message, const char **labels, const char **notes,
                            int count, int focus, bool notesBelow, const WCHAR *yLabel, bool *yPressed,
                            const int *icons = NULL);
+
+// The same with X, and its word for each row: NULL for a row X does nothing
+// on, which has no X in the footer. Choose a disc sets and clears a game's
+// default disc with it.
+int ShowAlertListXActionUI(const char *heading, const char *message, const char **labels, const char **notes,
+                           int count, int focus, bool notesBelow, const WCHAR *const *xLabels, bool *xPressed,
+                           const char *detailLine = NULL);
 
 // Change cover's adjusting: for the focused row, its picture cut again,
 // moved by the right stick's travel (moveX right, moveY down, in its

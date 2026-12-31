@@ -41,7 +41,9 @@ These are the speeds observed while testing the same game where possible. They s
 | Omni360 PC helper | Over 7 MB/s |
 | GodStix, one of its two server options | 8–9 MB/s |
 
-The X-Store and Omni360 direct results were close in the initial test, and X-Store later reached 4 MB/s. It would be misleading to claim Omni360 is faster at direct console downloads based on these observations. Omni360's PC helper exceeded 7 MB/s in the test. GodStix reached 8–9 MB/s in its test, the highest direct-console result observed so far.
+The X-Store and Omni360 direct results were close in the initial test, and X-Store later reached 4 MB/s. It would be misleading to claim Omni360 is faster at direct console downloads based on these observations. Omni360's PC helper exceeded 7 MB/s in the test. GodStix reached 8–9 MB/s in its test, the highest direct-console result observed in these tests.
+
+The Omni360 direct figure is from before its downloads changed to eight connections. On 29 December 2026 one wired console averaged 8.1 MB/s over a 5.1 GB game ([Download speed](download-speed.md)). That was a different game and day, so it isn't in the table.
 
 ## The tools
 
@@ -52,7 +54,7 @@ Omni360 is intended to manage the whole path from a physical disc or downloaded 
 **Library and discovery**
 
 - Scans multiple configurable locations, which can be assigned as Games, Apps, Homebrew, Emulators or Ports.
-- Shows recently played games, and a Collections page with your favourites and collections you name yourself; any Home carousel can show one.
+- Shows recently played games and ports, and a Collections page with your favourites and collections you name yourself; any Home carousel can show one.
 - Xbox 360 and XBLA entries can show artwork, descriptions, genres, ratings and popularity sourced from Xbox Live's public metadata.
 - Original Xbox entries show artwork and community compatibility feedback rather than the same description data.
 - The library can be filtered by kind (Xbox 360, Original Xbox, Arcade, Indie) and by favourites, and searched by name. Games can be hidden from it without deleting them, and are then listed under their own Hidden filter. It is sorted alphabetically; other sort orders are not currently available.
@@ -61,9 +63,9 @@ Omni360 is intended to manage the whole path from a physical disc or downloaded 
 
 - Downloads Xbox 360 games, XBLA, indie games, DLC and title updates from Internet Archive collections.
 - Installs homebrew from the ConsoleMods repo, and a featured row of homebrew from its creators' own GitHub releases, always the latest version.
-- Installs ports (Ocarina of Time, Majora's Mask, Twilight Princess, Super Smash Bros., GoldenEye 007, Crash Team Racing, Super Mario All-Stars, Tetris Attack, Star Fox 64, Super Mario Sunshine, Tomb Raider, Half-Life, Hexen II, Grand Theft Auto III, Vice City, Sega Rally Championship, Resident Evil 4, Killer Instinct and Virtua Fighter to start) together with the ROM or disc image each one plays, from Internet Archive, checked to be the version the port needs.
-- Supports GOD and extracted-folder installation options.
-- Queues downloads and processes them one at a time.
+- Installs ports (Ocarina of Time, Majora's Mask, Twilight Princess, Super Smash Bros., GoldenEye 007, Crash Team Racing, Super Mario All-Stars, Tetris Attack, Star Fox 64, Super Mario Sunshine, Tomb Raider, Half-Life, Hexen II, Grand Theft Auto III, Vice City, Sega Rally Championship, Resident Evil 4, Killer Instinct, Virtua Fighter, Virtua Racing, Scud Race, Daytona USA 2, Ridge Racer Collection, Ace Driver Collection, Armed Police Batrider, Sonic 3 A.I.R., Dirt Dash, Driver 2, Vice City Stories and Super Smash Bros. Melee to start) together with the ROM or disc image each one plays, from Internet Archive, checked to be the version the port needs. Ports made on a PC from your own copy (God of War Collection, The Binding of Isaac: Rebirth, Slay the Spire 2, Cuphead, Balatro, CloverPit, Everything is Crab, New Super Mario Bros. Wii, Grand Theft Auto 2, Daytona USA (PC), Sonic R, San Francisco Rush 2049, Alien Trilogy, S.T.A.L.K.E.R.: Shadow of Chernobyl, Barnyard, Undertale (Butterscotch) and Chupathingy) are listed too, marked **PC REQUIRED**, with the steps to make them, and so are ports with no release yet, marked **NO RELEASE**, with their maker's page ([the full list](ports.md)).
+- Supports GOD and extracted-folder installation options, and lists a smaller download of many games beside the disc's.
+- Queues downloads and installs games one at a time, downloading the next game while the one before it finishes installing.
 - Individual downloads can be paused, resumed or cancelled. Downloads pause when Omni360 closes and resume when it is opened again, including after a console restart.
 - DLC and title updates can be downloaded for games whether or not the game is already installed.
 - DLC is currently handled as a per-game batch rather than letting users select individual DLC items. Avatar items and unrelated content are filtered out.
@@ -80,13 +82,13 @@ Omni360 is intended to manage the whole path from a physical disc or downloaded 
 
 **Other details**
 
-- Optional PC helper for downloads; the PC helper measured over 7 MB/s in the test above.
-- Twelve interface languages, selected automatically from console settings or changed manually.
+- Optional PC helper for downloads; the PC helper measured over 7 MB/s in the test above. The helper's local page can show Console Status (connection, activity, queue and speeds) so a download can be watched with the TV off.
+- Fourteen interface languages, selected automatically from console settings or changed manually.
 - Self-updater with release notes and user confirmation; migrates data/settings between versions.
 - Controller-friendly interface, multiple storage devices and external USB installation.
 - Shows time and can synchronize it over the internet, useful if the console's CMOS battery is no longer keeping time.
 - Temperature and IP information are available through a hidden menu.
-- With Omni360 Home in the Xbox Guide, the Guide's Home tab shows console temperatures, the running game's Title ID and its title update version.
+- With Omni360 Home in the Xbox Guide, the Guide's Home tab shows console temperatures, the running game's Title ID and its title update number.
 - While a game runs with its trainer loaded, pressing **Back + RB** (or the pair chosen in Settings) opens a menu over the game to turn the trainer's cheats on or off.
 - A customizable home screen (Edit Home: carousel, tiles, widgets, a grid of pages across and down, colours, wallpapers, fonts, sounds and button art), saved as themes. A Theme Store downloads themes other people made, and a theme can be shared from the console with a QR code. Startup can be the logo, a terminal, or a video you pick (converted to WMV9 on a PC first); Omni360 doesn't ship Xbox's own start-up videos. Background music plays your own MP3s while you browse (off unless turned on).
 - Change any game's cover, from Xbox Live, Xbox Unity, LaunchBox and MobCat or your own picture.
@@ -213,4 +215,4 @@ No single feature list tells the whole story. The best fit depends on whether so
 
 ### Download test caveat
 
-The speed figures are user-observed results from a small number of tests, not repeatable benchmark results. The X-Store result changed from 2.74 MB/s to 4 MB/s after allowing more time. Omni360 direct was measured at 2.8 MB/s, while the PC helper exceeded 7 MB/s. GodStix reached 8–9 MB/s. Different server loads and test timing may change the results.
+The speed figures are user-observed results from a small number of tests, not repeatable benchmark results. The X-Store result changed from 2.74 MB/s to 4 MB/s after allowing more time. Omni360 direct was measured at 2.8 MB/s, before its downloads changed (see above), while the PC helper exceeded 7 MB/s. GodStix reached 8–9 MB/s. Different server loads and test timing may change the results.

@@ -32,8 +32,9 @@ enum QueueJobKind
     QUEUE_JOB_TITLE_UPDATE,
     QUEUE_JOB_DISC_INSTALL, // not this queue's: DiscWorker's, in the same terms so the Queue page lists both
     QUEUE_JOB_GAME_INSTALL, // likewise GameInstaller's
-    QUEUE_JOB_HOMEBREW,     // an app, homebrew game or emulator from the ConsoleMods repo
-    QUEUE_JOB_FILE          // FileJobs.h's: a copy, move or delete from the file manager
+    QUEUE_JOB_HOMEBREW,       // an app, homebrew game or emulator from the ConsoleMods repo
+    QUEUE_JOB_FILE,           // FileJobs.h's: a copy, move or delete from the file manager
+    QUEUE_JOB_LOCAL_TRANSFER  // a game prepared on the PC helper's local page
 };
 
 enum QueueJobState
@@ -73,7 +74,7 @@ struct QueueJobSnapshot
     char phase[64];
     unsigned long long bytesDone;
     unsigned long long bytesTotal;    // 0 when unknown
-    unsigned long long bytesPerSec;
+    unsigned long long bytesPerSec;   // both evened out (TransferMeter.h), and 0 when unknown
     unsigned long long secondsLeft;
     float fraction;                   // the whole job, 0..1; negative when unknown
 
@@ -85,6 +86,8 @@ struct QueueJobSnapshot
     int step;                         // 0-based
     int stepCount;
     float stepFraction;               // this step, 0..1; negative when unknown
+    bool downloadedAhead;            // a game all downloaded before its turn: only waiting to be installed
+    bool installsAsItComes;           // a game that installs while it downloads: little is left after
 
     // Once finished: a short verdict ("Installed", "Not enough space") and
     // the line under it.
@@ -151,6 +154,24 @@ EnqueueResult EnqueueDlcPack(const DlcRarMatch &pack, const char *gameName, unsi
 EnqueueResult EnqueueTitleUpdate(const TitleUpdateMatch &update, const char *gameName, unsigned long titleId,
                                  const char *authHeader, const char *contentBase = NULL);
 
+// A game prepared on the PC helper's local page (ISO converted to GOD, or a
+// GOD / folder / XBLA package). Queued by LocalTransfer.cpp's poller so it
+// gets progress, pause/cancel, surfaced errors, and Night Mode / update
+// protection alongside every other install.
+struct LocalTransferRequest
+{
+    char id[48];
+    char kind[16];        // "god360", "godog", "xbla", "folder"
+    char name[128];
+    char titleId[16];
+    char contentType[16];
+    char platform[16];
+    unsigned long long size;
+    int fileCount;
+};
+
+EnqueueResult EnqueueLocalTransfer(const LocalTransferRequest &req);
+
 // A homebrew install: each .7z (or .zip) downloaded in turn into kindFolder,
 // unpacked into kindFolder\folder - over what's there, as Aurora's Homebrew
 // Store does - and deleted. The ConsoleMods repo's come from consolemods.org;
@@ -175,6 +196,14 @@ struct HomebrewJobSpec
     char kindFolder[512];
     char folder[64];
     char mirror[256]; // empty for none
+    // The size of urls[0]'s file when the Store knows it (a featured
+    // homebrew's or a port's), else 0. A download that ends short of it is
+    // kept to carry on from rather than unpacked: a 7z keeps its index at
+    // the end, so a short one only said "not a 7z archive" (issue #198).
+    unsigned long long size;
+    // Each URL's file's size, where the Store knows it (a port of several
+    // files, Featured.h): each is held to its own, as urls[0] is to size.
+    unsigned long long sizes[HOMEBREW_MAX_URLS];
 
     // A port's (Featured.h): the release zip's folder to unpack, if not
     // folder's name, and the game it plays - its files fetched from
@@ -182,6 +211,7 @@ struct HomebrewJobSpec
     // it. gameCount 0 for none. A release that is a bare .xex is saved as
     // it is.
     char unpack[48];
+    char xex[48]; // the .xex to start, noted in the folder once it's in (FOLDER_GAME_XEX_NOTE); empty for none
     PortGameFile games[PORT_GAME_FILES_MAX];
     int gameCount;
 };

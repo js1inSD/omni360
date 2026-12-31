@@ -87,7 +87,26 @@ void GetServiceNotice(char *out, size_t outSize);
 //
 // The releases are asked for when the Homebrew page first opens, not at
 // start, so a console that never opens it never asks.
-#define FEATURED_HOMEBREW_MAX 64 // the homebrew and the ports together; about 3.5 KB each
+// A third list, "pc_ports", is ports made on a PC from your own copy of the
+// game (God of War Collection's installer, Isaac's converter): no Install,
+// only "pc_steps", what to do, and they're installed once their folder is in
+// Ports - or with "installs": true, Install for the release's console part
+// (GTA 2's default.xex) and the steps for the game's files to add to it.
+// A fourth, "listed_ports", is every port with nothing to install yet (only
+// its source, or a build its maker hasn't posted): shown with a NO RELEASE
+// pill, its description and its maker's page - never a repost's - so the
+// Ports page lists every port there is. 0.45.0 and older don't read it, so never offer one's converter as
+// if it were the port.
+// A listed port may have a "copy": a build someone other than its maker
+// shares (Tokyo Games' site), behind link shorteners only a person can get
+// through. Its "by", "post" (their page for it), "unpack" (the zip's folder
+// that is the port) and "note" (its language, say). Get it from them shows
+// a QR code for a phone page that opens the post, and takes the MediaFire
+// address the shortener ends on; the console reads the file's link from
+// that page itself and installs it as any port (downloadFile.h). Nothing of
+// it is hosted, and the page says it isn't an official release. Older apps
+// ignore "copy" and show the port as listed.
+#define FEATURED_HOMEBREW_MAX 160 // the homebrew and the ports together; about 5 KB each (0.45.0 and older: 64)
 
 enum FeaturedRelease
 {
@@ -99,8 +118,10 @@ enum FeaturedRelease
 };
 
 // One file of a port's game. Most games are one; Killer Instinct's two
-// arcade boards are four (a zip and a disc each).
-#define PORT_GAME_FILES_MAX 4
+// arcade boards are four (a zip and a disc each), and Ridge Racer
+// Collection's three games and two chips are six MAME zips. 0.45.0 and
+// older read four, and leave a port with more out.
+#define PORT_GAME_FILES_MAX 8
 
 struct PortGameFile
 {
@@ -112,6 +133,14 @@ struct PortGameFile
     unsigned long crc;  // its CRC-32, or 0 for any: the version the port needs
     unsigned long long zipSize; // the download's, for the details and the space it needs; 0 if not known
 };
+
+// A port released as several loose files rather than one archive (Plants
+// vs. Zombies 2: its .xex and three .pak files): "files" names them, in the
+// order they're fetched, and each is taken from the newest release that has
+// it - such a maker puts only what changed in each release, as its own
+// updater expects. Each is saved as it is. One with "files" has no "asset",
+// so 0.45.0 and older leave it out. As many as HOMEBREW_MAX_URLS.
+#define PORT_FILES_MAX 4
 
 struct FeaturedHomebrew
 {
@@ -127,9 +156,33 @@ struct FeaturedHomebrew
     // the rest. A port plays a game it doesn't come with: the game is
     // fetched from Internet Archive with it and unzipped beside it.
     char unpack[48];      // the release zip's folder that is the port; folder's own name if empty
+    char xex[48];         // "xex": the .xex to start when it has several; empty for the usual choice
     char gameName[96];    // "Ocarina of Time (USA) (Rev 2)", as the details name it
-    PortGameFile games[PORT_GAME_FILES_MAX]; // the game's files, in the order they're fetched
+    union
+    {
+        PortGameFile games[PORT_GAME_FILES_MAX]; // the game's files, in the order they're fetched;
+                                                 // a listed port's copy's too ("copy": {"game"})
+        // A PC port's instead: it has no game to fetch, so it shares its
+        // room rather than make every entry bigger.
+        struct
+        {
+            char steps[1000]; // a PC port's "pc_steps": what to do, a line a step
+        } pc;
+    };
+    char page[200];       // a listed port's "page": its maker's, where to follow it
     int gameCount;        // 0 for a port that brings its own
+    bool pcRequired;      // from "pc_ports": made on a PC, so pc.steps instead of Install...
+    bool pcInstalls;      // ...or "installs": Install brings the console's part (its asset, as
+                          // any port's), and pc.steps say what to add from the game on a PC
+    bool listed;          // from "listed_ports": no release to install yet, only page
+    char copyBy[32];      // a listed port's "copy": who built it ("Tokyo Games"); empty for none...
+    char copyPost[200];   // ...their page for it, which the phone opens
+    char copyNote[120];   // ...and what to know first ("Its text is in Brazilian Portuguese."); may be empty
+    bool pcUsb;           // a PC port's "usb": it plays from the USB drive its steps make, not Ports
+    char files[PORT_FILES_MAX][32];     // "files": its release's loose files; none for one asset
+    int fileCount;
+    char fileTags[PORT_FILES_MAX][32];  // the release each comes from, once asked...
+    unsigned long long fileSizes[PORT_FILES_MAX]; // ...and its size
 
     // From the latest release, once asked.
     int release;     // FeaturedRelease

@@ -2,18 +2,20 @@
 
 Omni360 works on its own, but if you have a computer on the same network, **Omni360 Helper** can often make Store downloads faster. The computer downloads from Internet Archive and hands the game straight to the console over your network, while the console still checks, installs and manages everything. It works for disc games, Arcade games, DLC and title updates.
 
-The console tops out around 10 MB/s through the helper, against usually 2-7 MB/s on its own. How much it helps depends on your internet and on Internet Archive that day: see [Download speed](download-speed.md) for why it's faster and why sometimes it isn't.
+The console tops out around 10 MB/s through the helper on a network cable. On its own, one on a cable averaged 8 MB/s from a good server (December 2026), and it can be much less from a slow or distant one. On Wi-Fi, the console's link to your computer is usually the slow part: one console on a Wi-Fi adapter got 0.5-1.7 MB/s from the helper (December 2026), while the computer had the game at full speed. A cable, or a powerline adapter, makes the most difference. How much it helps depends on your internet and on Internet Archive that day: see [Download speed](download-speed.md) for why it's faster and why sometimes it isn't.
 
 ## Setting it up
 
 1. Download the helper for your computer from the [latest release](https://github.com/JustGillin/omni360/releases) and run it:
    - **Windows:** `Omni360Helper.exe`. Allow it through Windows Firewall when asked (private networks are enough). It sits in the system tray.
-   - **Mac:** `Omni360Helper-macos.zip`, which unzips to *Omni360 Helper*. The first time, right-click it and choose **Open**, since it isn't from the App Store. Allow incoming network connections when macOS asks. It sits in the menu bar.
+   - **Mac:** `Omni360Helper-macos.zip`, which unzips to *Omni360 Helper*. Move it to **Applications** with Finder before you open it: opened where it unzipped, macOS runs it from a read-only copy that can't update itself. The first time, right-click it and choose **Open**, since it isn't from the App Store. Allow incoming network connections when macOS asks. It sits in the menu bar.
    - **Linux:** `Omni360Helper-linux`. Browsers drop a downloaded file's permission to run, so give it back before starting it: right-click it → **Properties → Permissions → Is executable**, or `chmod +x Omni360Helper-linux` in a terminal. One user had it working on CachyOS with KDE Plasma (issue #83). Linux doesn't ask about its firewall the way Windows and macOS do, so if yours is on, open TCP port 36061 to your local network yourself, or the console finds the computer but can't pair ("check your firewall settings"):
      - ufw (CachyOS, Ubuntu, Mint): `sudo ufw allow from 192.168.0.0/16 to any port 36061 proto tcp` (use `10.0.0.0/8` if your network's addresses start with 10.)
      - firewalld (Fedora, openSUSE): `sudo firewall-cmd --permanent --zone=home --add-port=36061/tcp`, then `sudo firewall-cmd --reload`
 
      Its icon needs a desktop that shows tray icons. GNOME doesn't without an extension such as AppIndicator, but the pairing question still appears as a dialog if `zenity` or `kdialog` is installed (most GNOME and KDE desktops have one).
+
+     With no desktop, such as on a server or over SSH, start it with `./Omni360Helper-linux -terminal`. It shows no icon or dialogs, and you allow the Xbox by typing the code from your TV into the terminal. Press Ctrl+C to quit. Over SSH, start it inside `tmux` or `screen`, or it stops when you disconnect. Add `-cache <folder>` to choose where downloads go.
 2. On the console: **Settings → General → PC helper → Pair**.
 3. Your computer asks whether to allow the Xbox. Check it shows the same code as your TV, and allow it.
 
@@ -47,22 +49,38 @@ The console tops out around 10 MB/s through the helper, against usually 2-7 MB/s
 - A small green monitor sits beside the clock on the console.
 - On the Queue, a download coming through your computer shows its speed in green with **+ PC**.
 - The helper's icon is a green disc that spins while it downloads, and its menu shows the game and the speed. It turns grey when no Xbox is connected, such as when Omni360 is closed.
+- **Console Status** on the helper's local page shows whether the Xbox is connected, its address, what it is doing, the queue, and both the console's speed and this PC's download speed. The page refreshes by itself, so a long download can be watched with the TV off. This status view was suggested by IDIR54. An older Omni360 that does not send a report still shows as connected from its last check-in, with speeds measured from what this PC fetches and serves.
 
 ## Downloads the PC fetches ahead
 
-When you queue a game, a DLC pack or a title update, the console tells the helper about it. While the console is downloading, the helper leaves the rest of the queue alone, so the two don't split Internet Archive's speed. Once the console stops downloading, while it installs or **when you switch it off**, the helper fetches what's queued, one file at a time in the order you queued them. Leave the PC on and they're ready when you come back. The Queue shows a waiting job as coming from the PC with a percentage, so you can see how far along it is. It works for whole archive.org files (a Store game, a whole DLC pack, a title update); a single file picked out of a pack is read from its own address and isn't fetched ahead.
+When you queue a game, a DLC pack or a title update, the console tells the helper about it. While the console is downloading, the helper leaves the rest of the queue alone, so the two don't split Internet Archive's speed. Once the console stops downloading, while it installs or **when you switch it off**, the helper fetches what's queued, one file at a time in the order you queued them. The console doesn't wait for its turn to copy the next game over either: once it has all of one, it starts on the next while the first is still being installed, if its drive has room for both. Leave the PC on and they're ready when you come back: when Omni360 starts again with something left in the Queue, it gives the helper up to 15 seconds to answer before it goes to Internet Archive instead. The Queue shows a waiting job as coming from the PC with a percentage, so you can see how far along it is. It works for whole archive.org files (a Store game, a whole DLC pack, a title update); a single file picked out of a pack is read from its own address and isn't fetched ahead.
 
 ## Downloading games with the console off
 
 The helper can fetch Store games on the PC before the Xbox is switched on. In the helper's menu choose **Download games on this PC**. A page opens in your browser with the Store's games and a download queue.
 
+With `-terminal` there is no menu, so the helper prints the page's link when it starts. The link changes with every start, including the restart after an update, and works only on that computer. To open it from another one, forward its port over SSH, with the number after `127.0.0.1:` in the link: `ssh -L 41234:127.0.0.1:41234 you@computer`. Then open the link there.
+
 - **Your Internet Archive keys:** Store downloads are private on archive.org, so the helper needs your own access key and secret key (from <https://archive.org/account/s3.php>). Save them on the page. They are kept in the helper's data folder, never shown again, and only sent to archive.org.
 - **Pick games:** search the Store's list (Xbox 360, Original Xbox, Xbox Live Arcade and Indie Games) and press **Download**. A game uses the first release the Store lists for it, the same one Install picks by default, and a multi-disc game queues every disc. The PC downloads them one at a time into the same downloads folder the Xbox reads from.
-- **When the Xbox comes on:** nothing to press in the Store. Omni360 checks the helper's queue once it's paired and running, queues any of those games that aren't installed yet, and installs them over the network from the PC. They show up on the console's Queue page like any other install, and a game that was already installed is skipped.
+- **When the Xbox comes on:** nothing to press in the Store. Omni360 checks the helper's queue once it's paired and running, queues any of those games that aren't installed yet, and installs them over the network from the PC. They show up on the console's Queue page like any other install, and a game that was already installed is skipped. Arcade and indie games install as they do from the Store (an indie game brings the Indie Games update first, if the console needs it); one that's already on the console still gets a row on the Queue, which finds that out from its file list and says so. Before 0.46, Arcade and indie games from this page downloaded and then failed with "This isn't an Xbox 360 disc image".
 - **Once a game is installed on the Xbox:** it disappears from the helper's download queue and its cached file is deleted from the PC.
 - **The queue is kept on the PC:** it survives the helper restarting or updating itself. If the helper clears old files to make room for something new, the page shows **No longer on this PC** with **Download again**.
 
 The page listens on `127.0.0.1` only and needs its own random link, so other devices on your network can't open it. Games you pick here are Store games only; DLC packs and title updates still need to be queued on the console. Other regional versions of a game can be installed from Internet Archive on the console as before.
+
+## Sending a game already on this PC
+
+The same page can send a game you already have on the computer. Drop or choose an Xbox 360 or Original Xbox `.iso` / `.xiso`, or paste its path. The helper reads the Title ID, Media ID and name, then converts the image to Games on Demand on the PC, in Data files of about 170 MB so none of them reaches FATX's 4 GB limit. You can also queue a GOD package that is already built, an extracted folder with `default.xex` or `default.xbe`, or an XBLA / indie STFS package.
+
+When the Xbox is on and paired, Omni360 picks the prepared game up in the **Queue** alongside other installs, showing progress and speed and letting you pause or stop it (and keeping Night Mode and app updates from interrupting it). Files are copied over the network and placed where **Settings → Library → Where new things go** says:
+
+- Xbox 360 GOD: the games folder, as `<TitleID>\00007000\…`
+- Original Xbox GOD: the Original Xbox install folder, as `<TitleID>\00005000\…`
+- XBLA / indie: the arcade and indie Content folder
+- extracted folder: `<drive>:\Games\<name>` (using a FATX-safe version of the folder's name)
+
+The GOD header is written last, so a copy that stops partway never appears in the library. Uploaded copies are kept across helper restarts and removed from the PC once the game is installed (files added by path are left alone). An older Omni360 ignores this queue; an older helper simply has nothing for a newer console to pick up.
 
 ## If the computer goes away
 
@@ -71,5 +89,5 @@ If you switch the computer off or close the helper partway through, the download
 ## Settings and updates
 
 - **Where downloads go:** **Change downloads folder…** in the helper's menu picks another drive or folder. The helper makes an `Omni360Helper` folder inside the one you pick and clears out the old one.
-- **Updates:** from version 1.1.0 the helper updates itself. When a new release is out, its menu offers **Update to …**, and it installs the update by itself once nothing has downloaded for a while (untick **Install updates automatically** to stop that). It only installs an update signed with the project's key. If you have an older helper, download the new one from the release page once.
+- **Updates:** from version 1.1.0 the helper updates itself. When a new release is out, its menu offers **Update to …**, and it installs the update by itself once nothing has downloaded for a while (untick **Install updates automatically** to stop that). It only installs an update signed with the project's key. If you have an older helper, download the new one from the release page once. On a Mac, if updating says macOS is running a read-only copy of the app, quit the helper, move *Omni360 Helper* to **Applications** with Finder, open it from there and update again.
 - If the console and the helper are too far apart in version to work together, **Settings → PC helper** says which one needs updating, and so does the helper's menu.

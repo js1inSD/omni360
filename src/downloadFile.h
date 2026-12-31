@@ -48,8 +48,9 @@ Reading the response (DumpResponse):
   Omni360 does now, and it refuses chunked bodies.
 
 Speed: the console caps a socket's receive buffer at 255 KB, whatever
-XboxTLS asks for, so one connection's speed is that over the round trip.
-docs/download-speed.md has the measurements.
+XboxTLS asks for, so one connection's speed is that over the round trip. Big
+downloads from archive.org use several connections with smaller buffers - see
+ARCHIVE_CONNECTIONS, below. docs/download-speed.md has the measurements.
 */
 
 #ifndef DOWNLOAD_FILE_H
@@ -122,6 +123,76 @@ int httpRequestHTTPS(const std::string URL, HttpMethod method, const char *reque
                      DownloadProgressFn progressFn = NULL,
                      bool appendToFile = false);
 
+/// A download into a file from its start may be handed to the PC helper too,
+/// on this thread, while this is on: one appending always may. The caller
+/// must then carry on itself - the hand-off returns 206 with the file cut
+/// short, and a Range request for the rest goes through the helper. A port's
+/// game (DownloadQueue.cpp) turns it on around its fetch, as it knows how
+/// big the file should be.
+void HttpAllowFreshHandoff(bool allow);
+
+/// How a big download from archive.org is split up: this many connections,
+/// each asking for the receive buffer ArchiveWindowKB gives
+/// (XboxTLS_SetThreadReceiveWindow).
+///
+/// What matters is how much is on its way to the console at once, over all of
+/// its connections. Too little and the line stands idle for part of every
+/// round trip; more than the 100 Mbit port takes in one, and the rest queues
+/// up on the way, is dropped, and every connection goes silent together for
+/// about five seconds, then takes ten more to get back up to speed. Three
+/// connections with the full 255 KB each did that every half minute or so. The
+/// same amount over more connections is steadier too: a lost packet holds up
+/// an eighth of the download, not a third.
+///
+/// Measured 2026-12-29 on a wired console, 68 ms from the server, 50 s a run:
+///   3 x 255 KB   4.3 MB/s, silent for 10 s of it (9 MB/s between)
+///   8 x  96 KB   9.9 MB/s, never silent
+///  10 x  80 KB  10.5 MB/s, never silent
+///  12 x  64 KB  10.6 MB/s, never silent
+///   8 x 112 KB   8.5 MB/s, 11 until it went silent 38 s in
+///   8 x  64 KB   7.2 MB/s, never silent (10 s run)
+/// The port itself is good for about 11. Eight, as the PC helper uses.
+#define ARCHIVE_CONNECTIONS 8
+
+/// The receive buffer for each of ARCHIVE_CONNECTIONS, in KB, for a server
+/// roundTripMs away (XboxTLS_LastConnectMs; 0 for not known yet): between
+/// them, what the port takes in one round trip. On Wi-Fi, whose speed isn't
+/// known, never more in all than the three connections had before these. Two
+/// downloads at once - a game installing and an Arcade game, which are
+/// separate workers - have half each.
+unsigned long ArchiveWindowKB(unsigned long roundTripMs, bool wifi);
+
+/// Around a download that uses ARCHIVE_CONNECTIONS, for ArchiveWindowKB to
+/// know how many there are.
+void ArchiveTransferBegin();
+void ArchiveTransferEnd();
+
+/// For a line that can't take ARCHIVE_CONNECTIONS. ArchiveWindowKB counts on
+/// the port's full speed, and a slow line that says it's a cable - a phone's
+/// USB tethering, through a plugin - gets several times what it can carry on
+/// its way at once. Connections then go quiet over and over, and each one
+/// dropped for it costs a new TLS handshake: 31 of them in 330 MB in issue
+/// #208's log, with only two or three connections. So when it keeps happening,
+/// downloads use half as many, then two, and wait as long for data as they do
+/// on Wi-Fi. Five minutes without it brings back the step before.
+///
+/// Called when a connection of a big archive.org download was dropped because
+/// nothing arrived, with how fast that download has been going, in bytes a
+/// second. A fast line does it now and then too, and is left alone.
+void ArchiveWentQuiet(unsigned long long bytesPerSecond);
+
+/// How many of ARCHIVE_CONNECTIONS a download should use now. It may change
+/// part way through one.
+int ArchiveConnectionsNow();
+
+/// Whether to wait as long for data as on Wi-Fi.
+bool ArchiveLineUnsteady();
+
+/// How much of a download waits in memory for the drive (FileWriter, below),
+/// for downloads this thread makes from now on, in MB: 1 to 8. The usual 8 is
+/// for one connection; several share it out.
+void HttpSetThreadDriveQueue(int megabytes);
+
 /// @brief A connection kept open across a run of small GET requests.
 ///
 /// httpRequestHTTPS opens a new connection for every request - DNS lookup,
@@ -137,7 +208,7 @@ int httpRequestHTTPS(const std::string URL, HttpMethod method, const char *reque
 /// (HttpResponse.h), which finds their end from the response itself rather
 /// than by waiting for the connection to close.
 ///
-/// Buffer-mode GETs only - large downloads to a file stay on httpRequestHTTPS.
+/// To a buffer with HttpsSessionGet, or to a file with HttpsSessionGetFile.
 struct HttpsSession;
 
 /// Brings the network stack up for the session's lifetime. NULL on failure;
@@ -148,6 +219,9 @@ HttpsSession *HttpsSessionOpen(void printFunction(const char *_format, ...));
 /// over how many connections. Safe with NULL.
 void HttpsSessionClose(HttpsSession *session);
 
+/// How many connections it has opened so far. 0 with NULL.
+int HttpsSessionConnections(const HttpsSession *session);
+
 /// Same contract as httpRequestHTTPS in buffer mode: returns the HTTP status
 /// (0 or -1 on failure); on 200/206 the body is in dataBuffer and
 /// *dataBufferSize is its length; on a 302 the redirect target is in
@@ -155,6 +229,54 @@ void HttpsSessionClose(HttpsSession *session);
 /// as the body is NUL-terminated.
 int HttpsSessionGet(HttpsSession *session, const std::string &url, const char *extraHeaderLines,
                     char *dataBuffer, unsigned long long *dataBufferSize);
+
+/// Every archive.org server with a copy of the file at url, a storage server's
+/// own address (https://<server>/<n>/items/<item>/<file>), as addresses like
+/// it: that one first, then the item's pair of servers and any copies kept
+/// elsewhere, which are often far quicker. At least the one given. Returns how
+/// many.
+int ArchiveServersFor(const std::string &url, std::string *out, int maxOut);
+
+/// A range of a big file, to a file of its own, written from its start: what
+/// httpRequestHTTPS does with one, over a connection that stays open for the
+/// next. A disc game is a couple of hundred of these. Each had a connection of
+/// its own, and twice in one download (2026-12-30) a server giving the open
+/// ones 10 MB/s left every new one without an answer.
+///
+/// expectedBytes is how long the range is; a longer body is stopped there.
+/// Returns 206 if any of it came, all or not - the file's size says which -
+/// HTTP_STATUS_CANCELLED if progressFn stopped it, with what came kept in the
+/// file, or another status, with nothing in it worth keeping.
+int HttpsSessionGetFile(HttpsSession *session, const std::string &url, const char *extraHeaderLines,
+                        const char *path, unsigned long long expectedBytes, DownloadProgressFn progressFn);
+
+/// Bytes [from, from + length) of a file on an archive.org storage server,
+/// added to the end of the file at path, over ARCHIVE_CONNECTIONS connections
+/// at once. For the downloads that need the file to grow in order - its size
+/// is where the next try carries on from, and a RAR is unpacked while it
+/// comes in - where a disc game (GameInstaller.cpp) keeps separate pieces.
+///
+/// Each connection is a session of its own that fetches a block at a time
+/// into memory; this thread writes them out in order and calls progressFn.
+///
+/// The server a redirect picks can be ten times slower than another with the
+/// same file. So for 32 MB or more it asks the item's metadata who else has a
+/// copy, tries each on the first blocks, and moves the connections to the
+/// one that delivers them fastest.
+///
+/// Returns 206 once all of it is in the file; HTTP_STATUS_CANCELLED if
+/// progressFn said to stop; otherwise what stopped it, which can be 206 too
+/// if the PC helper came back and should have the rest. Whatever it returns,
+/// what's in the file is good. url is where the file is, redirects followed.
+///
+/// For what's left of a file from SHARED_DOWNLOAD_MIN up - a small one is in
+/// before eight connections would be open - and SHARED_DOWNLOAD_MAX is the
+/// most one file on the drive can hold.
+#define SHARED_DOWNLOAD_MIN (8ULL * 1024 * 1024)
+#define SHARED_DOWNLOAD_MAX 0xF0000000ULL
+int HttpGetRangeShared(const std::string &url, const char *extraHeaderLines, unsigned long long from,
+                       unsigned long long length, const char *path, DownloadProgressFn progressFn,
+                       void printFunction(const char *_format, ...));
 
 /// The Date header of the session's last response - the server's idea of
 /// today, for when the console's clock can't be trusted. False, with out
@@ -170,5 +292,25 @@ struct FileWriter;
 FileWriter *FileWriterStart(FILE *file);
 bool FileWriterWrite(FileWriter *writer, const char *data, size_t len);
 bool FileWriterFinish(FileWriter *writer);
+
+/// A file on MediaFire (a port copy's, Featured.h): its page's address, as a
+/// browser shows it - "https://www.mediafire.com/file/<id>/<name>/file",
+/// with or without www, the trailing /file or a ?query - made the address
+/// Omni360 keeps: https://www.mediafire.com/file/<id>/<name>, its name with
+/// anything but letters, digits, '.', '-' and '_' made '_'. MediaFire goes
+/// by the id alone, and a kept address with no '%' in it is safe to log
+/// (LogEscapePercent). The name keeps its .zip or .7z, which says how it's
+/// unpacked. False for anything else, or one that won't fit.
+bool MediaFireFileAddress(const char *pasted, char *out, size_t outSize);
+
+/// Whether url is an address MediaFireFileAddress made.
+bool IsMediaFireFileAddress(const char *url);
+
+/// The file's direct link, read from its MediaFire page: an address on one
+/// of its downloadNNNN servers that lasts a while, not for good - so it's
+/// asked for each time a download starts or carries on, and never kept.
+/// Returns 200 with out set; the page's status if it wasn't 200; or -1 for
+/// a page with no link on it (a file taken down, or a folder's page).
+int MediaFireDirectUrl(const char *fileAddress, char *out, size_t outSize);
 
 #endif

@@ -166,6 +166,9 @@
     <ClCompile Include="src\GameInstaller.cpp">
       <Filter>Source Files\Installs</Filter>
     </ClCompile>
+    <ClCompile Include="src\LocalTransfer.cpp">
+      <Filter>Source Files\Installs</Filter>
+    </ClCompile>
     <ClCompile Include="src\SevenZip.cpp">
       <Filter>Source Files\Installs</Filter>
     </ClCompile>
@@ -185,6 +188,9 @@
       <Filter>Source Files\Network</Filter>
     </ClCompile>
     <ClCompile Include="src\PcHelper.cpp">
+      <Filter>Source Files\Network</Filter>
+    </ClCompile>
+    <ClCompile Include="src\ConsoleStatus.cpp">
       <Filter>Source Files\Network</Filter>
     </ClCompile>
     <ClCompile Include="src\SpeedTest.cpp">
@@ -251,6 +257,9 @@
       <Filter>Source Files\Library</Filter>
     </ClCompile>
     <ClCompile Include="src\FolderGames.cpp">
+      <Filter>Source Files\Library</Filter>
+    </ClCompile>
+    <ClCompile Include="src\MultiDisc.cpp">
       <Filter>Source Files\Library</Filter>
     </ClCompile>
     <ClCompile Include="src\ScanProgress.cpp">
@@ -1233,6 +1242,9 @@
     <ClInclude Include="src\GodConvert.h">
       <Filter>Source Files\Installs</Filter>
     </ClInclude>
+    <ClInclude Include="src\LocalTransfer.h">
+      <Filter>Source Files\Installs</Filter>
+    </ClInclude>
     <ClInclude Include="src\DiscSource.h">
       <Filter>Source Files\Installs</Filter>
     </ClInclude>
@@ -1293,6 +1305,9 @@
     <ClInclude Include="src\PcHelper.h">
       <Filter>Source Files\Network</Filter>
     </ClInclude>
+    <ClInclude Include="src\ConsoleStatus.h">
+      <Filter>Source Files\Network</Filter>
+    </ClInclude>
     <ClInclude Include="src\SpeedTest.h">
       <Filter>Source Files\Network</Filter>
     </ClInclude>
@@ -1329,11 +1344,17 @@
     <ClInclude Include="src\DownloadQueue.h">
       <Filter>Source Files\Installs</Filter>
     </ClInclude>
+    <ClInclude Include="src\TransferMeter.h">
+      <Filter>Source Files\Installs</Filter>
+    </ClInclude>
     <ClInclude Include="src\SearchWorker.h">
       <Filter>Source Files\Store</Filter>
     </ClInclude>
     <ClInclude Include="src\CoverArt.h">
       <Filter>Source Files\Library</Filter>
+    </ClInclude>
+    <ClInclude Include="src\ArabicExtraLetters.h">
+      <Filter>Source Files\Interface</Filter>
     </ClInclude>
     <ClInclude Include="src\ArabicText.h">
       <Filter>Source Files\Interface</Filter>
@@ -1374,6 +1395,9 @@
     <ClInclude Include="dmc_unrar\dmc_unrar.c">
       <Filter>dmc_unrar</Filter>
     </ClInclude>
+    <ClInclude Include="dmc_unrar\rar30_fast.h">
+      <Filter>dmc_unrar</Filter>
+    </ClInclude>
     <ClInclude Include="dmc_unrar\xbox\intrin.h">
       <Filter>dmc_unrar</Filter>
     </ClInclude>
@@ -1387,6 +1411,9 @@
       <Filter>Source Files\Library</Filter>
     </ClInclude>
     <ClInclude Include="src\FolderGames.h">
+      <Filter>Source Files\Library</Filter>
+    </ClInclude>
+    <ClInclude Include="src\MultiDisc.h">
       <Filter>Source Files\Library</Filter>
     </ClInclude>
     <ClInclude Include="src\ScanProgress.h">
